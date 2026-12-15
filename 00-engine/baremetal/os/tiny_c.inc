@@ -5668,6 +5668,8 @@ tiny_c_exec:
 ; ============================================================================
 ; Section 9: 100% PIC-Safe Read-Only Tables & Diagnostic Strings
 ; ============================================================================
+; The X570-E S9 binary audit requires all tables after the code boundary.
+%macro TC_TABLES 0
 align 4, db 0
 vm_jt_base:
     dd tiny_c_exec.op_halt       - vm_jt_base
@@ -5855,3 +5857,7 @@ k_tc_f_div0:         db 'Division by zero',0
 k_tc_f_oob:          db 'Memory out of bounds',0
 k_tc_f_stack:        db 'Stack overflow/underflow',0
 k_tc_f_badpc:        db 'Invalid instruction pointer',0
+%endmacro
+%ifndef X570E_APPS
+TC_TABLES
+%endif

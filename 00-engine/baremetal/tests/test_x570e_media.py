@@ -43,8 +43,21 @@ class Media(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<Q32sI", buf, 40),
                          (len(model), hashlib.sha256(model).digest(), 2))
         flags = (self.temp / "manifest_defs.inc").read_text()
+        self.assertIn("%define LOAD_FILES 1\n", flags)
         self.assertEqual("X570E_PRO_PARTS" in flags, pro)
         self.assertEqual("X570E_RTL_FIRST" in flags, pro)
+        self.assertEqual(len(buf), 40 + 128)  # one M5 manifest, even on dual-model media
+        if pro:
+            self.assertNotIn(hashlib.sha256(self.small.read_bytes()).digest(), buf)
+            self.assertIn("%define X570E_PRO_PARTS 1\n", flags)
+            self.assertIn("%define X570E_PART_BYTES 536870912\n", flags)
+
+    def test_part_boundaries(self):
+        size = 22_016_023_168  # Qwen3.5-35B-A3B Q4_K_M
+        self.assertEqual(media.part_count(size), 42)
+        self.assertEqual(size % media.PART, 4_315_776)
+        self.assertEqual(media.part_count(41 * media.PART), 41)
+        self.assertEqual(media.part_count(41 * media.PART + 1), 42)
 
     def test_both_then_shared(self):
         both = len(self.small.read_bytes()) + len(self.pro.read_bytes())

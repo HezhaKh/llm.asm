@@ -36,6 +36,9 @@ default rel
 %define HTTP_DEFAULT_TOKENS 512
 %define HTTP_MAX_CAP        4096
 %define M5_TEXT_CAP         262144
+%define M5_CONTEXT          16384
+%define M5_THINK_LOW        256
+%define M5_THINK_HIGH       2048
 %define SYS_getrandom       318
 
 ; net/http_openai.inc request / stats layouts
@@ -44,6 +47,11 @@ default rel
 %define HREQ_MAX_TOKENS     16
 %define HREQ_STREAM_CB      24
 %define HREQ_CB_CTX         32
+; M5 extensions in the last three qwords of net_state.inc's http_gen_req.
+; HTTP leaves effort zero. These fields are separate from the stream context.
+%define HREQ_EFFORT         40          ; 0 off, 1 low, 2 high
+%define HREQ_THINK_USED     48          ; out: generated reasoning tokens
+%define HREQ_THINK_CB       56          ; optional (used, budget) -> 0 to stop
 %define HTTP_MSG_ENTRY_SZ   24
 %define HSTAT_PROMPT_TOKS   0
 %define HSTAT_COMP_TOKS     8
@@ -162,7 +170,7 @@ bm_qwen35_entry:
     mov byte [rel use_imma],1
     mov byte [rel kv_half],1
     mov dword [rel device],0
-    mov qword [rel max_seq],8192
+    mov qword [rel max_seq],M5_CONTEXT
     mov qword [rel gen_count],SELFTEST_N
     mov byte [rel no_think],1
     mov byte [rel raw_mode],0
@@ -421,16 +429,19 @@ m5_push_msg:
     pop rbx
     ret
 
-; Append assistant turn start with --no-think empty think block:
-;   <|im_start|>assistant\n<think>\n\n</think>\n\n
-; rdi = out_cur -> rdi = updated out_cur.
+; Qwen3.5 assistant prefix, matching host_chat.asm build_turn.
+; EAX = reasoning budget. Zero emits the complete empty block, while a
+; positive budget opens <think> followed by one newline.
 m5_push_asst_nothink:
+    xor eax,eax
+m5_push_asst:
     push rbx
     push rbp
     push r12
     push r13
     push r14
     push r15
+    mov ebp,eax
     mov eax,[rel tok_start]
     stosd
     lea rsi,[rel k_role_asst]
@@ -438,14 +449,18 @@ m5_push_asst_nothink:
     call encode_text
     mov eax,[rel tok_think]
     stosd
+    test ebp,ebp
+    jnz .open
     lea rsi,[rel k_double_lf]
     mov edx,2
     call encode_text
-    mov eax,[rel tok_think_end]
-    stosd
-    lea rsi,[rel k_double_lf]
-    mov edx,2
+    call m5_push_think_end
+    jmp .done
+.open:
+    lea rsi,[rel k_lf]
+    mov edx,1
     call encode_text
+.done:
     pop r15
     pop r14
     pop r13
@@ -453,6 +468,46 @@ m5_push_asst_nothink:
     pop rbp
     pop rbx
     ret
+
+; Append </think> and two newlines using this GGUF's own vocabulary.
+m5_push_think_end:
+    mov eax,[rel tok_think_end]
+    stosd
+    lea rsi,[rel k_double_lf]
+    mov edx,2
+    jmp encode_text
+
+; The prompt has already been consumed, so reuse its scratch IDs. Stop
+; naturally on </think>, or supply a newline before forcing the close at
+; the budget or an early end of turn. At most four IDs are needed.
+; EAX = first answer token on return.
+m5_finish_thinking:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    lea rdi,[rel text_ids]
+    cmp r15d,[rel tok_think_end]
+    je .close
+    lea rsi,[rel k_lf]
+    mov edx,1
+    call encode_text
+.close:
+    call m5_push_think_end
+    lea rsi,[rel text_ids]
+    mov rdx,rdi
+    sub rdx,rsi
+    shr rdx,2
+    call m5_prefill_ids
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    jmp m5_greedy_head
 
 ; ---------------------------------------------------------------------------
 ; m5_selftest: Prompt A (--no-think "Name the capital of France.", -n 32).
@@ -724,9 +779,8 @@ m5_benchmark:
 
 ; ---------------------------------------------------------------------------
 ; bm_qwen35_generate(rdi = request, rsi = stats): net/http_openai.inc hook.
-; Clears KV/DeltaNet state at start of every request, encodes the full ChatML
-; message list (--no-think) into text_ids, enforces max_seq on token count,
-; prefills, and streams greedy tokens via sink_cb.
+; Replay the supplied system, user and visible assistant messages into fresh
+; KV/DeltaNet state. Only the answer is passed to the stream callback.
 ; ---------------------------------------------------------------------------
 bm_qwen35_generate:
     enter_blob
@@ -738,6 +792,7 @@ bm_qwen35_generate:
     mov [r14+HSTAT_COMP_TOKS],rax
     mov [r14+HSTAT_TPS10],rax
     mov [r14+HSTAT_FINISH],rax
+    mov [r12+HREQ_THINK_USED],rax
 
     call m5_clear_state
 
@@ -758,26 +813,46 @@ bm_qwen35_generate:
     shr r8,2                            ; tokens written so far
     mov eax,M5_TEXT_CAP - 64
     cmp r8,rax
-    jae .msg_done
+    jae .overlength
     sub rax,r8
     cmp rcx,rax
-    jbe .len_ok
-    mov rcx,rax
-.len_ok:
+    ja .overlength
     call m5_push_msg
     add r13,HTTP_MSG_ENTRY_SZ
     dec rbx
     jmp .msg_lp
 .msg_done:
-    call m5_push_asst_nothink
+    ; Unknown effort settings use the original no-think template.
+    xor ebx,ebx
+    mov eax,M5_THINK_LOW
+    cmp qword [r12+HREQ_EFFORT],1
+    cmove ebx,eax
+    mov eax,M5_THINK_HIGH
+    cmp qword [r12+HREQ_EFFORT],2
+    cmove ebx,eax
+    mov eax,ebx
+    call m5_push_asst
     lea rax,[rel text_ids]
     sub rdi,rax
     shr rdi,2
     test rdi,rdi
     jz .zero_out
     mov [r14+HSTAT_PROMPT_TOKS],rdi
-    cmp rdi,[rel max_seq]
-    jb .toks_ok
+    mov rax,[rel max_seq]
+    sub rax,rdi
+    jbe .overlength
+    test ebx,ebx
+    jz .toks_ok
+    ; Reserve up to four IDs for closing the reasoning block. At most half
+    ; the remaining window goes to reasoning, leaving room for an answer.
+    sub rax,4
+    jbe .overlength
+    shr rax,1
+    jz .overlength
+    cmp rbx,rax
+    cmova rbx,rax
+    jmp .toks_ok
+.overlength:
     mov qword [r14+HSTAT_FINISH],1      ; overlength prompt: reject cleanly without chopping ChatML
     jmp .zero_out
 .toks_ok:
@@ -786,8 +861,42 @@ bm_qwen35_generate:
     call m5_prefill_ids
     call m5_greedy_head
     mov r15d,eax
+    test ebx,ebx
+    jz .answer
+.think:
+    cmp r15d,[rel tok_think_end]
+    je .close
+    cmp r15d,[rel tok_end]
+    je .close
+    cmp [r12+HREQ_THINK_USED],rbx
+    jae .close
+    mov edi,r15d
+    call m5_decode_step
+    mov r15d,eax
+    inc qword [r12+HREQ_THINK_USED]
+    test byte [r12+HREQ_THINK_USED],15
+    jnz .think
+    mov rax,[r12+HREQ_THINK_CB]
+    test rax,rax
+    jz .think
+    mov rdi,[r12+HREQ_THINK_USED]
+    mov rsi,rbx
+    push rbp
+    mov rbp,rsp
+    and rsp,-16
+    call rax
+    leave
+    test eax,eax
+    jnz .think
+    mov qword [r14+HSTAT_FINISH],2
+    jmp .zero_out
+.close:
+    call m5_finish_thinking
+    mov r15d,eax
 
-    ; Default to HTTP_DEFAULT_TOKENS if 0; clamp to min(HTTP_MAX_CAP, max_seq - prompt_len).
+.answer:
+    ; The requested limit applies to visible output. Recompute free space
+    ; after all hidden tokens and closing delimiters have been consumed.
     mov rbp,[r12+HREQ_MAX_TOKENS]
     test rbp,rbp
     jnz .have_max
@@ -797,7 +906,8 @@ bm_qwen35_generate:
     cmp rbp,rax
     cmova rbp,rax
     mov rax,[rel max_seq]
-    sub rax,[r14+HSTAT_PROMPT_TOKS]
+    sub rax,[rel position]
+    jbe .overlength
     cmp rbp,rax
     cmova rbp,rax
     mov rax,[r12+HREQ_STREAM_CB]

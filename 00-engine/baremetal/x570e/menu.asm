@@ -1,5 +1,5 @@
 ; X570-E removable-media entry point. Boot a sibling on this ESP only.
-; Assemble in 00-engine/baremetal with nasm -Werror -f bin x570e/menu.asm.
+; With -DX570E_DIRECT launch the PRO image once and return to firmware.
 %include "efi_header.inc"
 
 %define BS_WAIT_FOR_EVENT     96
@@ -90,6 +90,9 @@ entry:
     je .bad_path
     mov r13,rdi
 
+%ifdef X570E_DIRECT
+    lea rsi,[pro_image]
+%else
 .menu:
     watchdog 0                          ; no timeout while choosing
     mov rcx,r15
@@ -109,6 +112,7 @@ entry:
     imul eax,FILE_NODE_MAX
     lea rsi,[choices]
     add rsi,rax
+%endif
     mov rdi,r13
     mov ecx,FILE_NODE_MAX
     rep movsb
@@ -119,8 +123,10 @@ entry:
     show newline
 
     watchdog 300                        ; normal UEFI boot handoff
+%ifndef X570E_DIRECT
     cmp word [key+2],'2'
     jne .load
+%endif
     call trace_open
     lea rdi,[trace_start]
     call trace_puts
@@ -139,8 +145,10 @@ entry:
     call [rbx+BS_LOAD_IMAGE]
     test rax,rax
     js .load_error
+%ifndef X570E_DIRECT
     cmp word [key+2],'2'
     jne .start
+%endif
     lea rdi,[trace_loaded]
     call trace_puts
     call trace_close                    ; no stale file cursor across StartImage
@@ -150,7 +158,11 @@ entry:
     xor r8d,r8d
     call [rbx+BS_START_IMAGE]
     test rax,rax
+%ifdef X570E_DIRECT
+    jns .out                            ; no second launch after the child returns
+%else
     jns .menu
+%endif
     mov rsi,rax
     show start_failed
     lea rdi,[start_failed]
@@ -174,6 +186,10 @@ entry:
     lea rdi,[load_failed]
 .report:
     mov [error_label],rdi
+%ifdef X570E_DIRECT
+    mov r12,rsi                         ; preserve EFI_STATUS through printing and input
+    watchdog 0
+%endif
     lea rdi,[digits+32]
     lea rdx,[hex]
     mov ecx,16
@@ -186,8 +202,10 @@ entry:
     shr rsi,4
     loop .digit
     show digits
+%ifndef X570E_DIRECT
     cmp word [key+2],'2'
     jne .again
+%endif
     cmp qword [trace_file],0
     jne .record
     call trace_open
@@ -202,6 +220,15 @@ entry:
 .again:
     show again
     call read_key
+%ifdef X570E_DIRECT
+    mov rax,r12
+    jmp .out
+.bad_path:
+    mov rsi,0x8000000000000001          ; EFI_LOAD_ERROR
+    show bad_path
+    lea rdi,[bad_path]
+    jmp .report
+%else
     jns .menu
     jmp .out
 .bad_path:
@@ -211,6 +238,7 @@ entry:
     jmp .out
 .done:
     xor eax,eax
+%endif
 .out:
     add rsp,48
     pop r15
@@ -296,9 +324,13 @@ device_path_guid:
     db 0x7f,0xff,4,0
     times FILE_NODE_MAX-($-%%node) db 0
 %endmacro
+%ifndef X570E_DIRECT
 choices:
     choice '\EFI\BOOT\RTX3080.EFI'
+%endif
+pro_image:
     choice '\EFI\BOOT\PRO5000.EFI'
+%ifndef X570E_DIRECT
     choice '\EFI\BOOT\PROBE.EFI'
 
 menu:
@@ -310,13 +342,17 @@ menu:
     dw __utf16__('  [3]  Inspect PCI displays and NVIDIA GPUs (read only)'),13,10
     dw __utf16__('  [Esc]  Return to firmware'),13,10,13,10
     dw __utf16__('  Press 1, 2, 3 or Esc.'),13,10,0
+again:        dw 13,10,__utf16__('  Press any key for the menu.'),13,10,0
+bad_path:     dw __utf16__('Cannot resolve boot volume. Press a key to exit.'),0
+%else
+again:        dw 13,10,__utf16__('  Press any key to return to firmware.'),13,10,0
+bad_path:     dw __utf16__('  Cannot resolve boot volume. EFI status 0x'),0
+%endif
 starting:     dw 13,10,__utf16__('  Starting '),0
 newline:      dw 13,10,0
-bad_path:     dw __utf16__('Cannot resolve boot volume. Press a key to exit.'),0
 load_failed:  dw __utf16__('  Cannot load this file. Check the USB image. EFI status 0x'),0
 denied:       dw __utf16__('  Firmware blocked this image. EFI status 0x'),0
 start_failed: dw __utf16__('  Application failed. EFI status 0x'),0
-again:        dw 13,10,__utf16__('  Press any key for the menu.'),13,10,0
 hex:          db '0123456789ABCDEF'
 digits:       times 17 dw 0
 align 512, db 0

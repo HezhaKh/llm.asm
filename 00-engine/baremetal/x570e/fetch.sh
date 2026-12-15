@@ -50,3 +50,7 @@ check gsp_ga10x.bin "$gsp"
 model=Qwen3.5-0.8B-Q8_0.gguf
 fetch "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/$model" \
     "$model" 0ad885ffd4bb022fc4f0d33a3308fa108ef8613159d3b3a67e23abca056b7a6c
+
+model=Qwen3.5-35B-A3B-Q4_K_M.gguf
+fetch "https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/resolve/bc014a17be43adabd7066b7a86075ff935c6a4e2/$model" \
+    "$model" 3b46d1066bc91cc2d613e3bc22ce691dd77e6f0d33c9060690d24ce6de494375

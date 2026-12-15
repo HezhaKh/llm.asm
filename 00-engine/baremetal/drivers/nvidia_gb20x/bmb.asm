@@ -3709,6 +3709,9 @@ allow_list:
     dd M2_DOORBELL,0,ALLOW_TOKEN        ; W12 usermode doorbell = a work-submit token GSP returned
 %endif
 allow_end:
+%ifmacro APPS_TABLE 0
+APPS_TABLE
+%endif
 
 ; sha256 pins of the seven media files (tests/bmb_blobs.py pins), read-only.
 %include "bmb-pins.inc"
@@ -4234,6 +4237,7 @@ M3B_BSS
 %endif
 %ifdef X570E_TRACE
 TRACE_BSS
+X570E_CHAT_BSS
 %endif
 reserve_align 4096
 virtual_end:

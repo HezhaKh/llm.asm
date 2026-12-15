@@ -14,7 +14,11 @@ disassembles .text with two disassemblers and checks:
     only from S4);
   - --x570e with --engine only: the separate diagnostic handle opens the
     existing PRO5000.LOG at the boot volume root, seeks to EOF and writes
-    from the trace buffer. No other writable file handle is allowed.
+    from the trace buffer. No other writable file handle is allowed. Display
+    discovery resolves the GOP path to its PCI parent and reads three
+    configuration dwords from offset zero through a separate PCI handle.
+    The file browser uses the Simple File System protocol and read-only
+    files. Tiny C dispatches only through its bounded, fixed opcode table.
   - every gpu_wr32 call site with its offset and value against this step's
     allow-list, and the allow-list table bytes against the step inventory and
     the design 2.2 deny ranges;
@@ -77,6 +81,8 @@ fw = sys.argv[sys.argv.index("--fw") + 1] if "--fw" in sys.argv else re.search(r
 probe = "--probe" in sys.argv
 x570e = "--x570e" in sys.argv
 profile = ["-DX570E"] if x570e else []
+if x570e and "--direct" in sys.argv:
+    profile.append("-DX570E_DIRECT")
 # --engine DIR: an M3/M5 image (bmb.asm -DBMB_ENGINE, gb20x_m3_bmb.inc); DIR holds
 # its manifest (make m3hw: build/bmload-m3hw; make m5hw: build/bmload-m5hw).
 # --blob BIN ELF ENTRY_SYM: override embedded engine blob (defaults to M3's dense blob).
@@ -210,10 +216,59 @@ if engine:
 check(not bad_priv, f"no privileged instructions in code {bad_priv[:4]}")
 ind = [(hex(a), t) for a, t in reach if re.match(r"^call (r\w+|qword ptr)", t)]
 ijmp = [(hex(a), t) for a, t in reach if re.match(r"^jmp (r\w+|qword ptr)", t)]
+
+
+def audit_vm_dispatch():
+    """Return the one allowed VM jump site after checking its guards and targets."""
+    ops = ("halt imm lea_g lea_l push li lc lbu si sc jmp jz jnz ent pop_arg call ret sys "
+           "or xor and eq ne lt gt le ge shl shr add sub mul div mod neg not bnot "
+           "pre_add_i post_add_i pre_add_c post_add_c").split()
+    table = addr["vm_jt_base"]
+    targets = [addr["tiny_c_exec.op_" + op] for op in ops]
+    data = struct.pack(f"<{len(ops)}i", *(target - table for target in targets))
+    start = addr["tiny_c_exec"]
+    stop = min(a for name, a in addr.items() if "." not in name and a > start)
+    vm = {a for a, _ in reach if start <= a < stop}
+    check(addr["allow_end"] <= table and table + len(data) == addr["tc_kw_table"] <= addr["reloc_page"]
+          and img[table - BASE:table - BASE + len(data)] == data
+          and all(t in vm and t >= targets[0] for t in targets),
+          "X570-E: all 41 signed entries in the read-only Tiny C table select their VM handlers")
+
+    loop, end = addr["tiny_c_exec.vm_loop"], targets[0]
+    code = [(a, t) for a, t in reach if loop <= a < end]
+    ins = [t for _, t in code]
+    bad_pc = f"jae 0x{addr['tiny_c_exec.fault_badpc']:x}"
+    check(len(ins) == 13 and ins[:2] == ["dec r11d", f"js 0x{addr['tiny_c_exec.fault_steps']:x}"]
+          and rip_arg(ins[2], "cmp ebx, dword ptr", "tc_vm_code_len") and ins[3] == bad_pc
+          and ins[4] == "mov ecx, dword ptr [r12+rbx*8]"
+          and ins[5] == "movsxd rdx, dword ptr [r12+rbx*8 + 0x4]"
+          and ins[6:9] == ["inc ebx", f"cmp ecx, {len(ops):#x}", bad_pc]
+          and rip_arg(ins[9], "lea r10,", "vm_jt_base")
+          and ins[10] == "movsxd r9, dword ptr [r10+rcx*4]"
+          and ins[11:] == ["add r9, r10", "jmp r9"],
+          "X570-E: Tiny C checks its step budget, PC and opcode before the signed table lookup")
+    branches = [(a, t, int(m[1], 16)) for a, t in reach
+                if (m := re.match(r"(?:call|j\w+|loop\w*) 0x([0-9a-f]+)\b", t))]
+    bypass = [(hex(a), t) for a, t, target in branches if loop < target < end]
+    check(not bypass, f"X570-E: no branches enter the middle of the Tiny C dispatch loop {bypass}")
+    outside = [t for a, t, target in branches if a in vm and target not in vm]
+    check(sorted(outside) == sorted(f"call 0x{addr[k]:x}" for k in ("tc_os_call", "tc_append_z")),
+          f"X570-E: Tiny C jumps stay in the VM, calls only the app service and error formatter {outside}")
+    return (hex(code[-1][0]), "jmp r9") if code else None
+
+
 if engine:
     def ptr(t):
         m = re.search(r"# 0x([0-9a-f]+)$", t)
         return int(m[1], 16) if m else None
+
+    def rip_arg(insn, op, sym):
+        return insn.startswith(op + " [rip ") and ptr(insn) == addr[sym]
+
+    if x570e:
+        vm_jump = audit_vm_dispatch()
+        check(ijmp.count(vm_jump) == 1, "X570-E: exactly one bounded Tiny C indirect jump")
+        ijmp = [site for site in ijmp if site != vm_jump]
     gen = addr["m3_env"] + 96                       # m3/m3_env.inc M3E_GENERATE
     ok_call = lambda f, t: ((f in ("efi_call", "net_snp_efi", "eh_guard") and t == "call rax")
                             or ptr(t) in (addr["tcpc_place"], addr["tcpc_consumer"], addr["tcpc_skip"])
@@ -238,6 +293,8 @@ def efi_sites(reach, addr, func_of, trace=False):
     if trace:
         glob[addr["trace_root"]] = "LogRoot"
         glob[addr["trace_file"]] = "LogFile"
+        glob[addr["desk_pci_io"]] = "DeskPci"
+        glob[addr["files_sfs"]] = "BrowserSFS"
     regsrc, sites = {}, []
     for i, (a, t) in enumerate(reach):
         m = re.match(r"mov (rdi|rax), qword ptr \[rip \+ 0x[0-9a-f]+\] # 0x([0-9a-f]+)", t)
@@ -275,6 +332,9 @@ allowed = {
 if trace:
     allowed["LogRoot"] = {8, 16}                  # Open, Close
     allowed["LogFile"] = {16, 40, 48, 56, 80}    # Close, Write, GetPosition, SetPosition, Flush
+    allowed["DeskPci"] = {48}                     # Pci.Read only
+    allowed["BrowserSFS"] = {8}                   # OpenVolume only
+    allowed["BootServices"].add(184)              # LocateDevicePath, pinned below to desk_find_display
 if engine:
     pages = sorted({(f, t) for _, f, t, _ in sites if t in ("BootServices+40", "BootServices+48")})
     check(pages and {f for f, _ in pages} <= {"load_one", "m3_blob_load", "m3_env_pages", "m3_env_free"},
@@ -311,29 +371,74 @@ if trace:
     check(Counter(actual) == Counter(expected), f"X570-E: dedicated diagnostic file operations {actual}")
     windows = {t: w for _, t, w in log_sites}
 
-    def log_arg(insn, op, sym):
-        return insn.startswith(op + " [rip ") and ptr(insn) == addr[sym]
-
     path = "\\PRO5000.LOG\0".encode("utf-16le")
     offset = addr["trace_path"] - BASE
     w = windows.get("LogRoot+8", [])
     check(img[offset:offset + len(path)] == path and len(w) >= 6
-          and log_arg(w[-6], "mov rdi, qword ptr", "trace_root")
-          and log_arg(w[-5], "lea rsi,", "trace_file")
-          and log_arg(w[-4], "lea rdx,", "trace_path")
+          and rip_arg(w[-6], "mov rdi, qword ptr", "trace_root")
+          and rip_arg(w[-5], "lea rsi,", "trace_file")
+          and rip_arg(w[-4], "lea rdx,", "trace_path")
           and w[-3:] == ["mov ecx, 0x3", "xor r8d, r8d", "mov rax, qword ptr [rdi + 0x8]"],
           "X570-E: only the existing PRO5000.LOG is opened read/write without CREATE")
     w = windows.get("LogFile+56", [])
-    check(len(w) >= 3 and log_arg(w[-3], "mov rdi, qword ptr", "trace_file")
+    check(len(w) >= 3 and rip_arg(w[-3], "mov rdi, qword ptr", "trace_file")
           and w[-2] in ("mov rsi, 0xffffffffffffffff", "mov rsi, -0x1", "mov rsi, -1")
           and w[-1] == "mov rax, qword ptr [rdi + 0x38]",
           "X570-E: the only diagnostic seek is to EOF")
     w = windows.get("LogFile+40", [])
-    check(len(w) >= 4 and log_arg(w[-4], "mov rdi, qword ptr", "trace_file")
-          and log_arg(w[-3], "lea rsi,", "trace_bytes")
-          and log_arg(w[-2], "lea rdx,", "trace_buf")
+    check(len(w) >= 4 and rip_arg(w[-4], "mov rdi, qword ptr", "trace_file")
+          and rip_arg(w[-3], "lea rsi,", "trace_bytes")
+          and rip_arg(w[-2], "lea rdx,", "trace_buf")
           and w[-1] == "mov rax, qword ptr [rdi + 0x28]",
           "X570-E: only trace_flush writes trace_buf with the trace_bytes count")
+
+    # The GOP's PCI parent can differ from the compute GPU. Keep the display
+    # protocol separate from the PciIo handle used for GPU initialization.
+    locate = [(f, w) for _, f, t, w in sites if t == "BootServices+184"]
+    w = locate[0][1] if locate else []
+    check(len(locate) == 1 and locate[0][0] == "desk_find_display" and len(w) >= 5
+          and rip_arg(w[-5], "lea rdi,", "pci_io_guid")
+          and rip_arg(w[-4], "lea rsi,", "desk_path")
+          and rip_arg(w[-3], "lea rdx,", "desk_parent")
+          and rip_arg(w[-2], "mov rax, qword ptr", "bs")
+          and w[-1] == "mov rax, qword ptr [rax + 0xb8]",
+          "X570-E: only desk_find_display uses LocateDevicePath to resolve the GOP's PCI parent")
+    display = [(f, w) for _, f, t, w in sites if t == "DeskPci+48"]
+    w = display[0][1] if display else []
+    check(len(display) == 1 and display[0][0] == "desk_find_display" and len(w) >= 8
+          and rip_arg(w[-8], "mov rdi, qword ptr", "desk_pci_io")
+          and w[-7] == "test rdi, rdi" and w[-6].startswith(("je ", "jz "))
+          and w[-5:-2] == ["mov esi, 0x2", "xor edx, edx", "mov ecx, 0x3"]
+          and rip_arg(w[-2], "lea r8,", "desk_cfg")
+          and w[-1] == "mov rax, qword ptr [rdi + 0x30]",
+          "X570-E: desk_find_display reads only PCI configuration bytes 0-11 into desk_cfg")
+
+    browser = [(f, t, w) for _, f, t, w in sites if f.startswith("files_") or t.startswith("BrowserSFS+")]
+    expected = [("files_scan", "BootServices+312"), ("files_scan", "BootServices+72"),
+                ("files_get_usb", "BootServices+152"), ("files_get_usb", "BootServices+152"),
+                ("files_access", "BrowserSFS+8"), ("files_access", "File+8"),
+                ("files_access", "File+64"), ("files_access", "File+32"), ("files_access", "File+32")]
+    actual = [(f, t) for f, t, _ in browser]
+    check(Counter(actual) == Counter(expected), f"X570-E: browser filesystem and protocol operations {actual}")
+    handles = [w for _, t, w in browser if t == "BootServices+152"]
+    scan = next((w for _, t, w in browser if t == "BootServices+312"), [])
+    check(len(scan) >= 7 and rip_arg(scan[-6], "lea rsi,", "sfs_guid")
+          and len(handles) == 2 and all(len(w) >= 4 for w in handles)
+          and rip_arg(handles[0][-4], "lea rsi,", "files_dp_guid")
+          and rip_arg(handles[0][-3], "lea rdx,", "files_dp")
+          and rip_arg(handles[1][-4], "lea rsi,", "sfs_guid")
+          and rip_arg(handles[1][-3], "lea rdx,", "files_sfs"),
+          "X570-E: browser enumerates filesystems and queries DevicePath then SimpleFileSystem")
+    w = next((w for _, t, w in browser if t == "BrowserSFS+8"), [])
+    check(len(w) >= 6 and w[-6] == f"call 0x{addr['files_select']:x}"
+          and rip_arg(w[-5], "mov rdi, qword ptr", "files_sfs")
+          and rip_arg(w[-2], "lea rsi,", "root_dir"),
+          "X570-E: browser opens the selected filesystem into the read-only root handle")
+    w = next((w for _, t, w in browser if t == "File+8"), [])
+    check(len(w) >= 5 and rip_arg(w[-5], "lea rsi,", "file")
+          and rip_arg(w[-4], "lea rdx,", "files_path")
+          and w[-3:] == ["mov ecx, 0x1", "xor r8d, r8d", "mov rax, qword ptr [rdi + 0x8]"],
+          "X570-E: browser opens the requested path read-only without CREATE")
 rt = [(hex(a), f) for a, f, t, _ in sites if t.startswith("RuntimeServices")]
 check(len(rt) == (1 if step >= 4 else 0) and all(f == "x1" for _, f in rt), f"RuntimeServices sites {rt} (ResetSystem in x1, S4+)")
 stores_rt = [(hex(a), t) for a, t in reach if "ptr [rdx + 0x58]" in t or "ptr [rcx + 0x58]" in t]

@@ -34,6 +34,11 @@ test-x570e:
 	python3 tests/test_x570e_snp.py
 	python3 tests/test_x570e_chat.py
 	python3 tests/test_x570e_media.py
+	python3 tests/test_x570e_files.py
+	python3 tests/test_x570e_display.py
+	python3 tests/test_x570e_desktop.py
+	python3 tests/test_x570e_apps.py
+	python3 m5/test_turn.py
 
 build:
 	mkdir -p $@

@@ -1,10 +1,10 @@
 # X570-E Gaming • Bootable UEFI fork
 
-This fork targets the **Ryzen 7 3700X, 32 GB DDR4, GeForce RTX 3080 and RTX PRO 5000 Blackwell 48 GB**. One USB image lets you choose a GPU or run a read-only PCI probe. Both engines can load Qwen3.5 from USB and chat locally without an installed OS.
+This fork targets the **Ryzen 7 3700X, 32 GB DDR4, GeForce RTX 3080 and RTX PRO 5000 Blackwell 48 GB**. The USB starts the offline PRO desktop automatically. It loads Qwen3.5-35B-A3B Q4_K_M and prefers a firmware display on the 3080. No installed operating system or network is required.
 
 **[Build and boot the X570-E image](00-engine/baremetal/x570e/README.md)** · [Media builder](00-engine/baremetal/x570e/build.py) · [UEFI boot tests](00-engine/baremetal/tests/test_x570e_boot.py)
 
-Experimental hardware support. The boot menu and loaders have been tested under QEMU/OVMF. Physical GPU inference on this board is unverified. Each boot uses one GPU. Performance figures below describe upstream's hardware.
+Use **F1** for GPU status, **F2** for read-only USB browsing, **F3** for help and **/demo** to run a Tiny C app. The PRO handles all inference. The 35B model and dual-card display still need physical testing on the target board. Performance figures below describe upstream's hardware.
 
 ---
 

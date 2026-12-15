@@ -62,6 +62,9 @@ load_one:
     rep stosq
 %ifdef X570E_LOCAL_MODEL
     say x570e_k_read
+    mov edi,X570E_USB_WD_S
+    mov esi,WD_CODE_XFER
+    call watchdog
 %else
     ; header line: [i/N] GET http://ip:port/name, size
     call nl
@@ -107,7 +110,12 @@ load_one:
     say k_alloc_fail
     call print_efi_status
     call nl
+%ifdef X570E_LOCAL_MODEL
+    say x570e_k_alloc
+    jmp .fail_msg                       ; failed AllocatePages returned no buffer to free
+%else
     jmp .fail
+%endif
 .allocated:
     mov rax,[rbx+LM_BYTES]
     mov [rbp+BM_SIZE],rax
@@ -128,7 +136,11 @@ load_one:
     call print_dec
     say k_pages_nl
     ; transfer
+%ifdef X570E_LOCAL_MODEL
+    mov edi,X570E_USB_WD_S
+%else
     mov edi,WD_RUN_S
+%endif
     mov esi,WD_CODE_XFER
     call watchdog
     call net_now_ms
@@ -181,6 +193,9 @@ load_one:
     call nl
     mov [rbp+BM_XFER_MS],r13d
     ; sha256
+%ifdef X570E_LOCAL_MODEL
+    say x570e_k_hash
+%endif
     mov edi,WD_RUN_S
     mov esi,WD_CODE_HASH
     call watchdog
