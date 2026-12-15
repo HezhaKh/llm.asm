@@ -10,12 +10,13 @@ ROOT = Path(__file__).resolve().parents[1]
 ASM = """
 bits 64
 default rel
-global files_list,files_read,files_volumes,files_text,files_ok,sfs,bs
+global files_list,files_read,files_volumes,files_text,files_ok,sfs,bs,loaded_image
 global sfs_guid,files_dp_guid,file_info_guid
 %define BS_FREE_POOL 72
 %define BS_HANDLE_PROTOCOL 152
 %define BS_LOCATE_HANDLE_BUFFER 312
 %define BY_PROTOCOL 2
+%define LOADED_IMAGE_DEVICE 24
 %define SFS_OPEN_VOLUME 8
 %define FILE_OPEN 8
 %define FILE_CLOSE 16
@@ -55,6 +56,7 @@ file: resq 1
 root_dir: resq 1
 sfs: resq 1
 bs: resq 1
+loaded_image: resq 1
 FILES_BSS
 """
 
@@ -94,7 +96,8 @@ class Files(unittest.TestCase):
         self.bs = (U64 * 40)()
         self.root = (U64 * 9)()
         self.child = (U64 * 9)()
-        self.boot, self.external = (U64 * 2)(), (U64 * 2)()
+        self.boot, self.external, self.internal = (U64 * 2)(), (U64 * 2)(), (U64 * 2)()
+        self.volumes = {1: self.boot, 2: self.internal, 3: self.external, 7: self.external}
         self.paths = {
             1: PCI + USB + END,          # boot, do not duplicate
             2: PCI + END,                # internal drive
@@ -103,8 +106,14 @@ class Files(unittest.TestCase):
             5: USB + b"\x7f\x01\x04\0" + END,  # multiple instances
             6: PCI * 64 + USB + END,     # excessive depth
             7: PCI + USB + END,          # duplicate SFS
+            8: END,                      # empty device path
+            9: b"\x03\x05\x04\0" + END,  # malformed USB node
+            10: b"\x00\x01\x04\0" + END,  # invalid device type
+            11: b"\x03\x01\x02\0" + END,  # short node
         }
         self.handles = (U64 * len(self.paths))(*self.paths)
+        self.loaded_image = (U64 * 4)(0, 0, 0, 1)
+        U64.in_dll(self.lib, "loaded_image").value = ADDR(self.loaded_image)
         U64.in_dll(self.lib, "bs").value = ADDR(self.bs)
         U64.in_dll(self.lib, "sfs").value = ADDR(self.boot)
 
@@ -116,7 +125,7 @@ class Files(unittest.TestCase):
         bind(self.bs, 312, self.locate, U64, U64, U64, OUT, OUT)
         bind(self.bs, 152, self.protocol, U64, U64, OUT)
         bind(self.bs, 72, self.free, U64)
-        for volume in self.boot, self.external:
+        for volume in self.boot, self.external, self.internal:
             bind(volume, 8, self.open_volume, U64, OUT)
         bind(self.root, 8, self.open_child, U64, OUT, U64, U64, U64)
         bind(self.child, 64, self.get_info, U64, U64, OUT, U64)
@@ -141,7 +150,13 @@ class Files(unittest.TestCase):
             output[0] = c.cast(self.paths[handle], c.c_void_p).value
         elif guid == self.guid("sfs_guid"):
             self.events.append(("sfs", handle))
-            output[0] = ADDR(self.boot if handle == 1 else self.external)
+            if handle not in self.volumes:
+                return 1
+            output[0] = ADDR(self.volumes[handle])
+            if self.fault == "changed sfs":
+                output[0] = ADDR(self.external)
+            if self.fault == "failed sfs":
+                return 1
         else:
             return 1
         return 0
@@ -202,10 +217,10 @@ class Files(unittest.TestCase):
         return result
 
     def test_volume_filter(self):
-        self.assertEqual(self.result("volumes"), b"0: boot USB\n1: USB volume\n")
+        self.assertEqual(self.result("volumes"), b"0: boot USB\n1: USB volume\nD0: non-USB volume\n")
         self.assertEqual(self.events, [
             ("locate", 2, self.guid("sfs_guid"), 0),
-            ("sfs", 1), ("sfs", 3), ("sfs", 7), ("free", ADDR(self.handles)),
+            ("sfs", 2), ("sfs", 3), ("sfs", 7), ("free", ADDR(self.handles)),
         ])
         self.result("list", b"1:/")
         self.assertIn(("volume", ADDR(self.external)), self.events)
@@ -213,7 +228,47 @@ class Files(unittest.TestCase):
         self.paths[3] = PCI + END
         self.result("read", b"1:/file", False)
         self.result("list", b"2:/", False)
+        self.assertEqual(self.events, [("sfs", 3)])
+
+    def test_explicit_non_usb(self):
+        for command, path in (("list", b"D0:/"), ("read", b"d0:/notes/my file.txt"),
+                              ("read", b"D0:\\other.txt")):
+            self.events.clear()
+            self.result(command, path)
+            self.assertEqual(self.events[:2], [("sfs", 2), ("volume", ADDR(self.internal))])
+            if command == "read":
+                self.assertEqual(self.events[2][2:], (1, 0))
+        self.events.clear()
+        self.result("read", b"D0/notes")
+        self.assertIn(("volume", ADDR(self.boot)), self.events)
+        self.events.clear()
+        for path in b"D:/", b"D0:", b"D0:test", b"D00:/", b"D10:/", b"D0://", b"d0:/../bad", b"D1:/":
+            self.result("list", path, False)
         self.assertEqual(self.events, [])
+        self.paths[2] = PCI + PCI + END  # handle and SFS address reused
+        self.result("read", b"D0:/file", False)
+        self.assertEqual(self.events, [("sfs", 2)])
+        self.paths[2] = PCI + END
+        self.volumes[2] = self.external
+        self.result("list", b"D0:/", False)
+        self.assertEqual(self.events, [("sfs", 2), ("sfs", 2)])
+
+    def test_slot_limits(self):
+        for handle in range(20, 44):
+            volume = (U64 * 2)()
+            volume[1] = self.boot[1]
+            self.volumes[handle] = volume
+            self.paths[handle] = PCI[:-1] + bytes([handle]) + (USB if handle % 2 else b"") + END
+        self.handles = (U64 * len(self.paths))(*self.paths)
+        self.result("list", b"D1:/", False)  # new drives require a refresh
+        listing = self.result("volumes")
+        self.assertEqual(len(listing.splitlines()), 20)
+        self.assertIn(b"9: USB volume\n", listing)
+        self.assertTrue(listing.endswith(b"D9: non-USB volume\n"))
+        self.result("list", b"D9:/")
+        self.assertIn(("volume", ADDR(self.volumes[36])), self.events)
+        self.result("list", b"9:/")
+        self.assertIn(("volume", ADDR(self.volumes[35])), self.events)
 
     def test_directory(self):
         for path in b"", b"/", b"0:/", b"\\notes\\", b"1:/notes/":
@@ -231,10 +286,26 @@ class Files(unittest.TestCase):
             self.entries = [entry]
             self.result("list", b"/", False)
 
+    def test_boot_revalidation(self):
+        for fault in "changed sfs", "failed sfs":
+            self.fault = fault
+            self.result("list", b"0:/", False)
+            self.result("read", b"x", False)
+            self.assertEqual(self.events, [("sfs", 1), ("sfs", 1)])
+            self.events.clear()
+        self.fault = None
+        self.paths[1] = None
+        self.result("list", b"", False)
+        self.loaded_image[3] = 0
+        self.result("read", b"x", False)
+        U64.in_dll(self.lib, "loaded_image").value = 0
+        self.result("list", b"0:/", False)
+        self.assertEqual(self.events, [])
+
     def test_read(self):
-        self.assertEqual(self.result("read", b"notes/file.txt"), b"abc\ndef\nghi ???")
+        self.assertEqual(self.result("read", b"notes/my file.txt"), b"abc\ndef\nghi ???")
         self.assertEqual(self.events, [
-            ("volume", ADDR(self.boot)), ("open", "\\notes\\file.txt", 1, 0),
+            ("sfs", 1), ("volume", ADDR(self.boot)), ("open", "\\notes\\my file.txt", 1, 0),
             ("close", ADDR(self.child)), ("close", ADDR(self.root)),
         ])
         self.data = b""
@@ -249,7 +320,8 @@ class Files(unittest.TestCase):
 
     def test_errors(self):
         for path in b".", b"..", b"a/../b", b"/./x", b"//x", b"x//y", b"1:x", b"10:/x", \
-                b"c:\\x", b"x*", b"a\x1b", b"x ", b"x" * 256, b"x\x80", b"abc./x":
+                b"c:\\x", b"x*", b"a\x1b", b"x ", b"x" * 256, b"x\x80", b"abc./x", \
+                b" x", b"/ x", b"1:/ x", b"foo/ bar", b"foo\\ bar", b"foo /bar":
             self.result("list", path, False)
         for path in b"", b"/", b"1:/", b"x/":
             self.result("read", path, False)

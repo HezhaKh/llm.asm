@@ -1,9 +1,9 @@
 ; ============================================================================
 ; net/udp_dhcp.inc - Pure x86-64 NASM UDP + Real DHCPv4 Client (DISCOVER/OFFER/REQUEST/ACK)
 ;
-; Acquires a live LAN IPv4 address, subnet mask, and gateway on Proxmox vmbr0
-; (or QEMU slirp). Falls back cleanly to static 192.168.1.250/24 (gw 192.168.1.1)
-; if no DHCP server responds within ~3.5 seconds.
+; Acquire an IPv4 address, subnet mask and gateway. The direct X570-E desktop
+; also uses option 6 for DNS and stays offline if no lease arrives. Other
+; images retain their static fallback of 192.168.1.250/24 (gw 192.168.1.1).
 ; ============================================================================
 
 %define DHCP_PORT_SERVER    67
@@ -96,6 +96,10 @@ net_udp_rx:
     rol r8w,8                           ; src_port
     movzx r9d,word [rdx+2]
     rol r9w,8                           ; dst_port
+%ifdef X570E_DIRECT
+    cmp r8d,53
+    je dns_rx                           ; verifies peer, local port and question
+%endif
     cmp r9d,DHCP_PORT_CLIENT
     jne .ret
     cmp r8d,DHCP_PORT_SERVER
@@ -250,6 +254,9 @@ net_dhcp_rx:
     mov r8d,NET_STATIC_MASK             ; default subnet mask 255.255.255.0
     mov r9d,[r13+20]                    ; siaddr fallback
     mov r10d,0                          ; router gw = 0
+%ifdef X570E_DIRECT
+    mov dword [dns_option],0
+%endif
 
     ; Walk DHCP TLV options starting at offset 240
     mov ecx,240
@@ -290,6 +297,18 @@ net_dhcp_rx:
     mov r10d,[r13+rcx+2]
     jmp .opt_nxt
 .chk_srv:
+%ifdef X570E_DIRECT
+    cmp al,6                            ; IPv4 resolver list, first entry
+    jne .server_id
+    cmp r15d,4
+    jb .opt_nxt
+    test r15d,3
+    jnz .opt_nxt
+    mov eax,[r13+rcx+2]
+    mov [dns_option],eax
+    jmp .opt_nxt
+.server_id:
+%endif
     cmp al,54                           ; Server Identifier
     jne .opt_nxt
     cmp r15d,4
@@ -321,6 +340,10 @@ net_dhcp_rx:
     mov [dhcp_server_ip],r9d
     mov [dhcp_offered_mask],r8d
     mov [dhcp_offered_gw],r10d
+%ifdef X570E_DIRECT
+    mov eax,[dns_option]
+    mov [dns_offer],eax
+%endif
     mov byte [dhcp_state],DHCP_STATE_REQUEST
     mov edi,3                           ; immediately send DHCPREQUEST!
     call net_dhcp_send_msg
@@ -342,6 +365,12 @@ net_dhcp_rx:
     mov r10d,[dhcp_offered_gw]
 .gw_ok:
     mov [net_gw],r10d
+%ifdef X570E_DIRECT
+    mov eax,[dns_option]
+    test eax,eax
+    cmovz eax,[dns_offer]
+    mov [dns_server],eax
+%endif
     mov byte [dhcp_state],DHCP_STATE_BOUND
     mov byte [net_dhcp_ok],1
 
@@ -355,8 +384,8 @@ net_dhcp_rx:
     ret
 
 ; ----------------------------------------------------------------------------
-; net_dhcp_acquire() -> eax = 1 if DHCP bound, 0 if static fallback bound
-; Runs ~3.5 second DISCOVER->OFFER->REQUEST->ACK loop using ACPI PM timer.
+; net_dhcp_acquire() -> eax = 1 if DHCP bound, 0 otherwise
+; Runs a nine-second DISCOVER->OFFER->REQUEST->ACK loop using net_now_ms.
 ; ----------------------------------------------------------------------------
 net_dhcp_acquire:
     push rbx
@@ -372,6 +401,11 @@ net_dhcp_acquire:
     mov dword [dhcp_server_ip],0
     mov dword [dhcp_offered_mask],NET_STATIC_MASK
     mov dword [dhcp_offered_gw],0
+%ifdef X570E_DIRECT
+    mov dword [dns_offer],0
+    mov dword [dns_server],0
+    mov byte [dns_waiting],0
+%endif
     mov byte [dhcp_state],DHCP_STATE_DISCOVER
     mov byte [dhcp_bcast],0             ; start with standard unicast (0x0000), toggle on retry
     mov byte [net_dhcp_ok],0
@@ -434,6 +468,15 @@ net_dhcp_acquire:
     ret
 
 .timeout:
+%ifdef X570E_DIRECT
+    ; Desktop networking requires an actual lease. Do not claim a static IP.
+    mov byte [dhcp_state],DHCP_STATE_IDLE
+    mov dword [net_ip],0
+    mov dword [net_mask],0
+    mov dword [net_gw],0
+    mov dword [dns_server],0
+    mov byte [net_dhcp_ok],0
+%else
     ; Clean static fallback: 192.168.1.250/24, gateway 192.168.1.1
     mov byte [dhcp_state],DHCP_STATE_IDLE
     mov dword [net_ip],NET_STATIC_IP
@@ -441,6 +484,7 @@ net_dhcp_acquire:
     mov dword [net_gw],NET_STATIC_GW
     mov byte [net_dhcp_ok],0
     call net_arp_announce
+%endif
     xor eax,eax
     pop r13
     pop r12

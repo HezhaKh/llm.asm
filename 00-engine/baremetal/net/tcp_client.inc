@@ -38,7 +38,11 @@
 %define TCPC_RANGES      64             ; remembered out-of-order ranges
 %define TCPC_AHEAD_MAX   (1 << 20)      ; furthest accepted offset past rcv_nxt
 %define TCPC_ACK_EVERY   (8 * 1460)     ; ACK from the RX path after this many bytes
+%ifdef X570E_DIRECT
+%define TCPC_SYN_TRIES   3              ; interactive fetch waits 1 + 2 + 4 s
+%else
 %define TCPC_SYN_TRIES   6
+%endif
 
 ; net_tcp_rx hook: rsi = segment, edi = source IP (NBO), edx = length >= 20.
 ; Jumps to tcpc_rx for the connected peer, otherwise falls through.

@@ -1,5 +1,6 @@
 ; Linux host stub for the M5 UEFI chat. Each stdin byte is one keystroke.
 ; NUL / EOF mean no key. Console text goes to stdout.
+; argv[1] selects the configuration, argv[2..] are scripted model replies.
 bits 64
 default rel
 global _start
@@ -30,6 +31,8 @@ _start:
     mov byte [lg_live],1
     cmp qword [rsp],1
     je .go
+    lea rax,[rsp+24]
+    mov [replies],rax
     mov rax,[rsp+16]
     cmp byte [rax],'d'
     setne [lg_live]
@@ -53,6 +56,39 @@ exit:
     syscall
 
 ; Host doubles only. The real file and GOP implementations have separate tests.
+env_report:
+    lea rdi,[chat_temp]
+    call chat_model
+    chat_add test_platform
+    call chat_hardware
+    lea rdi,[chat_temp]
+    ret
+env_devices:
+    lea rdi,[chat_temp]
+    chat_add test_devices
+    lea rdi,[chat_temp]
+    ret
+peripheral_report:
+    lea rdi,[chat_temp]
+    chat_add test_peripherals
+    lea rdi,[chat_temp]
+    ret
+; No network calls or sockets in the host mock.
+ethernet_status:
+    lea rdi,[chat_temp]
+    chat_add test_ethernet
+    lea rdi,[chat_temp]
+    mov byte [m3b_net_up],1
+    mov eax,1
+    ret
+ethernet_stop:
+    mov byte [m3b_net_up],0
+    ret
+web_fetch:
+    lea rsi,[fetch_event]
+    call event_line
+    mov eax,1
+    ret
 desk_start:
 desk_clear:
 desk_scroll:
@@ -69,25 +105,110 @@ app_stop:
     mov byte [app_focus],0
     ret
 app_load:
+    test rdi,rdi
+    jnz .load
+    lea rdi,[demo]
+.load:
+    lea rsi,[app_event]
+    call event_line
     mov byte [app_running],1
     mov eax,1
     ret
+; Test saves only emit diagnostic text, never a filesystem write.
+save_text:
+    push rsi
+    lea rsi,[save_event]
+    call event_line
+    pop rdi
+    lea rsi,[body_event]
+    call event_line
+    mov eax,1
+    ret
+event_line:
+    push rdi
+    mov rdi,rsi
+    call puts.con
+    pop rdi
+    call puts.con
+    lea rdi,[lf]
+    jmp puts.con
+; A minimal stand-in for the real validator in files.inc. As in firmware,
+; the input path pointer advances and only list can accept an empty path.
+files_make_path:
+    cmp r12d,1
+    ja bad
+    mov ecx,256
+.next:
+    mov al,[rdi]
+    inc rdi
+    test al,al
+    jz .end
+    cmp al,32
+    jb .reject
+    cmp al,'?'
+    je .reject
+    cmp word [rdi-1],'..'
+    je .reject
+    loop .next
+.reject:
+    xor eax,eax
+    ret
+.end:
+    test r12d,r12d
+    jz .valid
+    cmp ecx,256
+    je .reject
+    cmp byte [rdi-2],'/'
+    je .reject
+.valid:
+    mov eax,1
+    ret
 files_volumes:
+    lea rdi,[volumes_event]
+    call puts.con
     lea rsi,[volumes]
     jmp copy_result
 files_list:
+    push rdi
+    lea rdi,[list_event]
+    call puts.con
+    pop rdi
     lea rsi,[listing]
+    cmp dword [rdi],'1:/'
+    jne copy_result
+    lea rsi,[second_listing]
     jmp copy_result
 files_read:
+    push rdi
+    lea rdi,[read_event]
+    call puts.con
+    pop rdi
+    cmp dword [rdi],'miss'
+    je .missing
+    lea rsi,[private_note]
+    cmp dword [rdi],'note'
+    je copy_result
     mov rsi,rdi                         ; return the requested path as file data
+    jmp copy_result
+.missing:
+    lea rsi,[missing_note]
+    call copy_result
+    mov byte [files_ok],0
+    ret
 copy_result:
     lea rdi,[files_text]
+    mov ecx,FILES_CAP+1
 .next:
     lodsb
     stosb
     test al,al
-    jnz .next
+    jz .done
+    loop .next
+    jmp bad
+.done:
     mov byte [files_ok],1
+    mov eax,FILES_CAP+1
+    sub eax,ecx
     ret
 
 puts:
@@ -145,6 +266,7 @@ stall_ms:
 
 ; Send the actual M5 input to the host test as binary records on stderr.
 ; Counts, effort, roles and lengths are little-endian qwords.
+; Two status bytes record which tab and app state the model saw.
 record:
     mov eax,1
     mov edi,2
@@ -167,6 +289,11 @@ m3_http_generate:
     mov edx,8
     call record
     lea rsi,[http_gen_req+40]
+    call record
+    mov edx,1
+    lea rsi,[desk_tab]
+    call record
+    lea rsi,[app_running]
     call record
 .msg:
     mov rsi,r8
@@ -191,6 +318,36 @@ m3_http_generate:
     test eax,eax
     jz .abort
 .answer:
+    mov rax,[replies]
+    test rax,rax
+    jz .echo
+    mov rdi,[rax]
+    test rdi,rdi
+    jz .echo
+    add qword [replies],8
+    ; A leading # simulates an incomplete answer cut off at the token limit.
+    cmp byte [rdi],'#'
+    jne .script
+    inc rdi
+    mov qword [http_gen_stats+24],1
+.script:
+    cmp byte [rdi],0
+    je .done
+    ; Split inside the action keyword, just as a real tokenizer may do.
+    push rdi
+    mov esi,1
+    call [http_gen_req+24]
+    pop rdi
+    test eax,eax
+    jz .abort
+    inc rdi
+    xor esi,esi
+.size:
+    cmp byte [rdi+rsi],0
+    je .last
+    inc esi
+    jmp .size
+.echo:
     mov rax,[latest]
     mov rsi,[rax-8]
     mov rdi,[rax-16]
@@ -206,6 +363,7 @@ m3_http_generate:
     jz .abort
     lea rdi,[tail]
     mov esi,3
+.last:
     call [http_gen_req+24]
     test eax,eax
     jnz .done
@@ -222,8 +380,26 @@ section .data
 X570E_CHAT_DATA
 eh_vram_va_cur: dq EH_VRAM_VA+0x40000000
 eh_vram_base: dq 0
+test_platform: db ' / RTX PRO 5000 / mock firmware',10,0
+test_devices: db 'Mock PCI inventory',10,0
+test_peripherals: db 'Mock peripheral report',10,0
+test_ethernet: db 'Mock DHCP address 192.0.2.3',10,0
+fetch_event: db '<mock fetch> ',0
+web_result: db 'Text from simulated page',10,0
+volumes_event: db '<mock volumes>',10,0
+list_event: db '<mock list>',10,0
+read_event: db '<mock read>',10,0
+app_event: db '<mock app> ',0
+demo: db 'stopwatch',0
+save_event: db '<mock save> ',0
+body_event: db '<mock body> ',0
+save_result: db 'Simulated save complete',10,0
+lf: db 10,0
 volumes: db '0: boot USB',10,'1: USB volume',10,0
 listing: db 'QWEN.GGU',10,'notes.txt',10,0
+second_listing: db 'reports',10,'photos',10,0
+private_note: db 'Test note contents',10,0
+missing_note: db 'Test file unavailable',10,0
 app_error: db 'test app error',0
 con_in: dq input
 input: dq 0,0
@@ -241,12 +417,14 @@ app_running: resb 1
 app_focus: resb 1
 x570e_large: resb 1
 latest: resq 1
+replies: resq 1
 key: resd 1
 ticks: resd 1
 eh_wd_code: resd 1
 lg_live: resb 1
 m3_dead: resb 1
 m3_why: resb 1
+m3b_net_up: resb 1
 http_gen_len: resd 1
 http_gen_req: resq 8
 http_gen_stats: resq 4

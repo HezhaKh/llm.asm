@@ -669,11 +669,13 @@ net_poll:
     push r14
     push r15
     call net_poll_rx_only
+%ifndef X570E_DIRECT
     call net_tcp_tick
     cmp byte [net_in_infer],0
     jne .done
     call net_tcp_dispatch_http
 .done:
+%endif
     pop r15
     pop r14
     pop r13
@@ -687,6 +689,7 @@ net_poll:
 ; net_print_status() - Prints live NIC / IP / GW / Port / Packet stats
 ; ----------------------------------------------------------------------------
 net_print_status:
+%ifndef X570E_DIRECT
     push rbx
     cmp byte [net_up],0
     jne .is_up
@@ -754,6 +757,7 @@ net_print_status:
     call print_dec
     call nl
     pop rbx
+%endif
     ret
 
 ; ----------------------------------------------------------------------------
@@ -774,8 +778,15 @@ net_stack_init:
     mov qword [net_rx_pkts],0
     mov qword [net_tx_pkts],0
 
-    ; Calibrate pure-RDTSC ms clock (zero VMEXITs in polling loops!)
+    ; Keep the desktop's running timebase across on-demand client retries.
+%ifdef X570E_DIRECT
+    cmp qword [net_tsc_per_ms],0
+    jne .clock_ready
+%endif
     call net_calibrate_tsc
+%ifdef X570E_DIRECT
+.clock_ready:
+%endif
 %ifdef X570E_USB
     ; The 3080 local chat entry needs the clock but no Ethernet service.
     xor eax,eax
@@ -786,14 +797,18 @@ net_stack_init:
     call net_init
     test eax,eax
     jnz .nic_ok
+%ifndef X570E_DIRECT
     say k_net_no_nic
+%endif
     xor eax,eax
     pop r12
     pop rbx
     ret
 
 .nic_ok:
+%ifndef X570E_DIRECT
     call http_init_token
+%endif
 
     ; Zero ARP table
     lea rdi,[net_arp_table]
@@ -801,15 +816,27 @@ net_stack_init:
     mov ecx,(ARP_TABLE_SIZE * ARP_ENTRY_SIZE) / 8
     rep stosq
 
+%ifndef X570E_DIRECT
     ; Initialize TCP connection slots & bind per-slot RX/TX buffers
     call net_tcp_init
+%endif
 
     mov byte [net_up],1
 
+%ifdef X570E_DIRECT
+    ; Return SNP ownership to ethernet_status even if there is no link or
+    ; no DHCP lease. It reports the reason and shuts down for a clean retry.
+    call net_link_status
+    test eax,eax
+    jz .ready
+    call net_dhcp_acquire
+.ready:
+%else
     ; Acquire IP via real DHCPv4 (or fall back cleanly to 192.168.1.250/24)
     say k_net_dhcp_start
     call net_dhcp_acquire
     call net_print_status
+%endif
     mov eax,1
     pop r12
     pop rbx

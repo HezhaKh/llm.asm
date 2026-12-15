@@ -48,7 +48,11 @@
 %define NS_FILTER_UNICAST_BROADCAST 5
 %define NS_MAX_SNP 16
 %define NS_TX_SLOTS 32                  ; net_tx_bufs: 32 x 2048
+%ifdef X570E_DIRECT
+%define NS_LINK_WAIT_10MS 500           ; 5 s on interactive startup
+%else
 %define NS_LINK_WAIT_10MS 2500          ; 25 s
+%endif
 
 ; rax = firmware function; arguments in rdi, rsi, rdx, rcx, r8, r9, r10, r11.
 net_snp_efi:
@@ -115,21 +119,31 @@ net_init:
     mov qword [net_rx_pkts],0
     mov qword [net_tx_pkts],0
 
+%ifdef X570E_DIRECT
+    xor r13d,r13d                       ; normal PCI preference on first pick
+%endif
     call net_snp_pick
     test rax,rax
     jnz .have_snp
     call net_snp_connect_fw
     call net_snp_pick
     test rax,rax
+%ifndef X570E_DIRECT
     jnz .have_snp
     call net_snp_load_ipxe
     call net_snp_pick
     test rax,rax
+%endif
     jz .fail
 .have_snp:
     mov [net_snp],rax
     mov r12,[rax+NS_SNP_MODE]
     mov [net_snp_mode],r12
+%ifdef X570E_DIRECT
+    test r12,r12
+    jz .fail
+    mov r14d,[r12+NS_MODE_STATE]        ; remember who started the device
+%else
     say k_ns_use
     mov rdi,[net_name_ptr]
     call puts
@@ -137,6 +151,7 @@ net_init:
     mov eax,[net_snp_bdf]
     call net_snp_print_bdf
     call nl
+%endif
     cmp dword [r12+NS_MODE_STATE],0
     jne .started
     ns_snp NS_SNP_START
@@ -166,21 +181,57 @@ net_init:
     mov dword [net_tx_cur],0
     mov byte [net_snp_ready],1
     call net_snp_wait_link
+%ifdef X570E_DIRECT
+    ; If the preferred onboard port has no cable, try the other once.
+    ; Keep the initial selection for all other adapters, including QEMU.
+    test eax,eax
+    jnz .ready
+    test r13d,r13d
+    jnz .ready
+    mov eax,[net_pci_id]
+    mov r13d,0x812510ec                 ; RTL8125
+    cmp eax,0x15398086                  ; I211
+    je .alternate
+    cmp eax,r13d
+    jne .ready
+    mov r13d,0x15398086
+.alternate:
+    call net_snp_pick
+    test rax,rax
+    jz .ready
+    mov rsi,rax
+    call net_snp_shutdown
+    mov rax,rsi
+    jmp .have_snp
+.ready:
+%endif
     mov eax,1
     ns_restore
     ret
 .fail_state:
+%ifdef X570E_DIRECT
+    ; Initialize failed after our Start. Restore stopped state before
+    ; returning, but leave an already-started firmware interface alone.
+    test r14d,r14d
+    jnz .fail
+    cmp dword [r12+NS_MODE_STATE],1
+    jne .fail
+    ns_snp NS_SNP_STOP
+%else
     say k_ns_state
     mov eax,[r12+NS_MODE_STATE]
     call print_dec
     call nl
+%endif
 .fail:
+%ifndef X570E_DIRECT
     say k_ns_none
+%endif
     xor eax,eax
     ns_restore
     ret
 
-; net_snp_wait_link: poll media up to 25 s and report it.
+; Poll media for a bounded period. The desktop presents its own status.
 net_snp_wait_link:
     xor ebx,ebx
 .poll:
@@ -194,13 +245,17 @@ net_snp_wait_link:
     inc ebx
     jmp .poll
 .up:
+%ifndef X570E_DIRECT
     say k_ns_link_up
     imul eax,ebx,10
     call print_dec
     say k_ns_ms
+%endif
     ret
 .down:
+%ifndef X570E_DIRECT
     say k_ns_link_down
+%endif
     ret
 
 ; ----------------------------------------------------------------------------
@@ -428,6 +483,7 @@ net_snp_connect_fw:
     ret
 
 ; ----------------------------------------------------------------------------
+%ifndef X570E_DIRECT
 ; net_snp_load_ipxe: load and start \EFI\NET\IPXE.EFI from our boot volume,
 ; then give it every supported NIC: DisconnectController, ConnectController
 ; with iPXE only, not recursive. Prints each step; no effect without the file.
@@ -532,6 +588,7 @@ net_snp_load_ipxe:
     pop r12
     pop rbx
     ret
+%endif
 
 ; net_snp_pci_id(rdi = PCI I/O handle) -> eax = device<<16 | vendor (0 on
 ; error), [net_snp_cfg] = the same, [net_snp_bdf] = bus<<16 | dev<<8 | fn.
@@ -575,6 +632,7 @@ net_snp_pci_id:
     ret
 
 ; net_snp_pick -> rax = SNP of the most preferred supported NIC, or 0.
+; In direct mode R13D is 0 or the exact PCI ID of the alternate port.
 ; Sets net_pci_id, net_name_ptr and net_snp_bdf for it.
 net_snp_pick:
     push rbx
@@ -626,6 +684,13 @@ net_snp_pick:
     mov eax,[r12+NET_PCI_DEV_VENDOR]
     test eax,eax
     jz .free_none
+%ifdef X570E_DIRECT
+    test r13d,r13d
+    jz .any
+    cmp eax,r13d
+    jne .entry_next
+.any:
+%endif
     xor ebx,ebx
 .scan:
     cmp rbx,[net_snp_count]
@@ -671,6 +736,7 @@ net_snp_pick:
     pop rbx
     ret
 
+%ifndef X570E_DIRECT
 ; net_snp_print_status(rax = EFI status): "ok" or "E<n>". Keeps rax.
 net_snp_print_status:
     push rax
@@ -749,3 +815,4 @@ net_snp_putc:
     mov byte [net_snp_hexbuf+1],0
     lea rdi,[net_snp_hexbuf]
     jmp puts
+%endif

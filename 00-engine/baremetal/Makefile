@@ -38,6 +38,12 @@ test-x570e:
 	python3 tests/test_x570e_display.py
 	python3 tests/test_x570e_desktop.py
 	python3 tests/test_x570e_apps.py
+	python3 tests/test_x570e_environment.py
+	python3 tests/test_x570e_peripherals.py
+	python3 tests/test_x570e_save.py
+	python3 tests/test_x570e_ethernet.py
+	python3 tests/test_x570e_dns.py
+	python3 tests/test_x570e_web.py
 	python3 m5/test_turn.py
 
 build:

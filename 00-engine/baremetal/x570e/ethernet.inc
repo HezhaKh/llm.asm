@@ -1,0 +1,106 @@
+; X570-E desktop Ethernet is a synchronous client. Boot has already
+; installed net_snp_bs and calibrated the clock, but has not started SNP.
+; ethernet_status() -> RDI = chat_temp, EAX = 1 for a usable DHCP route.
+; Render only local adapter names and addresses, never request contents.
+ethernet_status:
+    mov byte [eth_state],1              ; firmware interface unavailable
+    cmp byte [m3b_net_up],1
+    je .check
+    call net_stack_init
+    test eax,eax
+    jz .no_snp
+    mov byte [m3b_net_up],1
+.check:
+    cmp byte [net_up],1
+    jne .no_snp
+    mov byte [eth_state],2              ; link unavailable
+    call net_link_status
+    test eax,eax
+    jz .no_link
+    mov byte [eth_state],3              ; DHCP unavailable
+    cmp byte [net_dhcp_ok],1
+    jne .no_lease
+    cmp dword [net_ip],0
+    je .no_lease
+
+    lea rdi,[chat_temp]
+    chat_add eth_dhcp
+    mov rsi,[net_name_ptr]              ; static ASCII from net_pci_id_table
+    call chat_append
+    chat_add eth_ip
+    mov esi,[net_ip]
+    call net_fmt_ip
+    mov rdi,rax
+    chat_add eth_gateway
+    mov esi,[net_gw]
+    call .address
+    chat_add eth_dns
+    mov esi,[dns_server]
+    call .address
+    mov byte [eth_state],4              ; no default gateway
+    cmp dword [net_gw],0
+    je .no_route
+    chat_add eth_lf
+    mov byte [eth_state],0
+    mov eax,1
+    jmp .return
+.address:
+    test esi,esi
+    jz .absent
+    call net_fmt_ip
+    mov rdi,rax
+    ret
+.absent:
+    chat_add eth_none
+    ret
+.no_route:
+    chat_add eth_route_error
+    jmp .fail
+.no_snp:
+    lea rdi,[chat_temp]
+    chat_add eth_no_snp
+    jmp .fail
+.no_link:
+    lea rdi,[chat_temp]
+    chat_add eth_no_link
+    jmp .fail
+.no_lease:
+    lea rdi,[chat_temp]
+    chat_add eth_no_lease
+.fail:
+    call ethernet_stop
+    xor eax,eax
+.return:
+    lea rdi,[chat_temp]
+    ret
+
+; Idempotent. Do not leave a stale lease or client receive hook active.
+ethernet_stop:
+    call m3b_net_stop
+    mov byte [net_up],0
+    mov byte [net_dhcp_ok],0
+    mov byte [dhcp_state],0             ; DHCP_STATE_IDLE
+    mov byte [tcpc_state],0             ; TCPC_CLOSED
+    mov byte [dns_waiting],0
+    mov dword [net_ip],0
+    mov dword [net_mask],0
+    mov dword [net_gw],0
+    mov dword [dns_server],0
+    ret
+
+%macro ETHERNET_DATA 0
+eth_dhcp:        db 'DHCP on ',0
+eth_ip:          db 10,'IPv4     ',0
+eth_gateway:     db 10,'Gateway  ',0
+eth_dns:         db 10,'DNS      ',0
+eth_lf:          db 10,0
+eth_none:        db 'none',0
+eth_route_error: db 10,'Offline. No default gateway.',10,0
+eth_no_snp:      db 'No usable UEFI Ethernet (SNP).',10,'Check UEFI Network Stack and',10,'the onboard LAN settings.',10,0
+eth_no_link:     db 'No Ethernet link.',10,'Check the cable and try again.',10,0
+eth_no_lease:    db 'No IPv4 lease from DHCP.',10,'Check the router and try again.',10,0
+%endmacro
+
+%macro ETHERNET_BSS 0
+eth_state: resb 1
+%endmacro

@@ -1,6 +1,6 @@
-; Offline M5 tools. The boot SFS cached by B1 is slot 0. Other slots are
-; restricted to filesystem handles with a USB device path. files_volumes()
-; refreshes these slots. Revalidate before every OpenVolume on another USB.
+; Offline M5 tools. Slot 0 is the boot SFS. Other USB volumes use 1:/ to 9:/,
+; non-USB volumes require D0:/ to D9:/. files_volumes() refreshes the slots.
+; Reacquire and compare the selected interface before every OpenVolume.
 ; files_list / files_read(rdi = NUL-terminated ASCII path) return eax = byte
 ; count, [files_text] = NUL-terminated text, [files_ok] = 1 on success, 0 on
 ; error. No console or trace output. The caller decides how to use the text.
@@ -11,6 +11,9 @@
 %define FILES_DIR       0x10
 %define FILES_MARK      12              ; LF + "[truncated]"
 %define FILES_USB_MAX   9               ; single-digit volume selectors
+%define FILES_DISK_MAX  10
+%define FILES_EXTRA_MAX (FILES_USB_MAX + FILES_DISK_MAX)
+%define FILES_DP_SHIFT  12              ; 4 KiB saved device path per slot
 
 files_volumes:
     push rbx
@@ -21,7 +24,7 @@ files_volumes:
     xor ecx,ecx
 .usb:
     cmp ecx,[files_nusb]
-    jae .done
+    jae .disks
     lea eax,[rcx+'1']
     mov [rbx],al
     inc rbx
@@ -29,6 +32,19 @@ files_volumes:
     call .line
     inc ecx
     jmp .usb
+.disks:
+    xor ecx,ecx
+.disk:
+    cmp ecx,[files_ndisk]
+    jae .done
+    mov byte [rbx],'D'
+    lea eax,[rcx+'0']
+    mov [rbx+1],al
+    add rbx,2
+    lea rsi,[files_k_disk]
+    call .line
+    inc ecx
+    jmp .disk
 .done:
     mov byte [rbx],0
     mov byte [files_ok],1
@@ -48,13 +64,19 @@ files_volumes:
     ret
 
 ; Enumerate only filesystem protocol handles. Do not open any volume here.
-; Keep both handle and interface address so removing a stick does not
-; silently renumber later slots until the user requests a fresh listing.
+; Keep the handle, interface address and complete device path. Slots stay
+; fixed until a new listing, even if one class of volume was initially empty.
 files_scan:
     push rbx
     push r12
     push r13
     mov dword [files_nusb],0
+    mov dword [files_ndisk],0
+    mov byte [files_scanned],1
+    lea rdi,[files_ifaces]
+    mov ecx,FILES_EXTRA_MAX
+    xor eax,eax
+    rep stosq
     mov qword [files_handles],0
     mov edi,BY_PROTOCOL
     lea rsi,[sfs_guid]
@@ -76,30 +98,47 @@ files_scan:
     jae .free
     mov rdi,[r12+rbx*8]
     inc rbx
+    mov rax,[loaded_image]
+    test rax,rax
+    jz .free
+    cmp rdi,[rax+LOADED_IMAGE_DEVICE]
+    je .next
     call files_get_usb
     mov rax,[files_sfs]
     test rax,rax
     jz .next
     cmp rax,[sfs]
     je .next
-    lea rdx,[files_usb_ifaces]
-    mov ecx,[files_nusb]
-    xor esi,esi
-.find:
-    cmp esi,ecx
-    je .save
-    cmp rax,[rdx+rsi*8]
+    lea rdi,[files_ifaces]
+    mov ecx,FILES_EXTRA_MAX
+    repne scasq
     je .next
-    inc esi
-    jmp .find
+    cmp byte [files_usb_node],0
+    je .disk
+    mov ecx,[files_nusb]
+    cmp ecx,FILES_USB_MAX
+    jae .next
+    inc dword [files_nusb]
+    jmp .save
+.disk:
+    mov ecx,[files_ndisk]
+    cmp ecx,FILES_DISK_MAX
+    jae .next
+    inc dword [files_ndisk]
+    add ecx,FILES_USB_MAX
 .save:
+    lea rdx,[files_ifaces]
     mov [rdx+rcx*8],rax
-    lea rdx,[files_usb_handles]
+    lea rdx,[files_slot_handles]
     mov rax,[r12+rbx*8-8]
     mov [rdx+rcx*8],rax
-    inc dword [files_nusb]
-    cmp dword [files_nusb],FILES_USB_MAX
-    jb .next
+    lea rdi,[files_paths]
+    shl ecx,FILES_DP_SHIFT
+    add rdi,rcx
+    mov rsi,[files_dp]
+    mov ecx,[files_dp_size]
+    rep movsb
+    jmp .next
 .free:
     mov rdi,r12
     boot_call BS_FREE_POOL
@@ -109,8 +148,8 @@ files_scan:
     pop rbx
     ret
 
-; Only a complete, single-instance device path with an explicit USB node
-; qualifies. Reject malformed lengths and paths over 4 KiB or 64 nodes.
+; Classify complete, nonempty, single-instance paths by USB messaging node.
+; Reject malformed lengths and paths over 4 KiB or 64 nodes.
 ; HandleProtocol(DevicePath) queries firmware metadata without disk I/O.
 files_get_usb:
     push rbx
@@ -127,7 +166,7 @@ files_get_usb:
     test rsi,rsi
     jz .out
     mov ecx,64
-    mov edx,4096
+    mov edx,1 << FILES_DP_SHIFT
     xor r8d,r8d
 .node:
     cmp edx,4
@@ -139,10 +178,31 @@ files_get_usb:
     jb .out
     cmp byte [rsi],0x7f
     je .end
+    cmp byte [rsi],1                   ; hardware, ACPI, messaging, media, BBS
+    jb .out
+    cmp byte [rsi],5
+    ja .out
+    cmp byte [rsi+1],0
+    je .out
     cmp word [rsi],0x0503              ; MSG_USB_DP, port and interface
-    jne .advance
+    jne .class
     cmp eax,6
     jne .out
+    jmp .usb
+.class:
+    cmp word [rsi],0x0f03              ; MSG_USB_CLASS_DP
+    jne .wwid
+    cmp eax,11
+    jne .out
+    jmp .usb
+.wwid:
+    cmp word [rsi],0x1003              ; MSG_USB_WWID_DP
+    jne .advance
+    cmp eax,12
+    jb .out
+    test al,1
+    jnz .out
+.usb:
     mov r8d,1
 .advance:
     add rsi,rax
@@ -153,8 +213,12 @@ files_get_usb:
 .end:
     cmp dword [rsi],0x0004ff7f         ; End Entire
     jne .out
-    test r8d,r8d
-    jz .out
+    cmp ecx,64                         ; no path before End Entire
+    je .out
+    mov [files_usb_node],r8b
+    mov eax,1 << FILES_DP_SHIFT
+    sub eax,edx
+    mov [files_dp_size],eax
     mov rdi,rbx
     lea rsi,[sfs_guid]
     lea rdx,[files_sfs]
@@ -170,24 +234,55 @@ files_select:
     mov eax,[files_slot]
     test eax,eax
     jnz .other
-    mov rax,[sfs]
+    ; The boot medium can also disappear during chat. Use the cached SFS
+    ; address only for comparison, never to call a possibly stale interface.
+    mov qword [files_sfs],0
+    mov rax,[loaded_image]
+    test rax,rax
+    jz .unavailable
+    mov rdi,[rax+LOADED_IMAGE_DEVICE]
+    test rdi,rdi
+    jz .unavailable
+    lea rsi,[sfs_guid]
+    lea rdx,[files_sfs]
+    boot_call BS_HANDLE_PROTOCOL
+    test rax,rax
+    jnz .unavailable
+    mov rax,[files_sfs]
+    cmp rax,[sfs]
+    jne .unavailable
+    ret
+.unavailable:
+    xor eax,eax
     mov [files_sfs],rax
     ret
 .other:
     push rbx
     lea ebx,[rax-1]
-    cmp dword [files_nusb],0
+    cmp ebx,FILES_EXTRA_MAX
+    jae .bad
+    cmp byte [files_scanned],0
     jne .lookup
     call files_scan
 .lookup:
-    cmp ebx,[files_nusb]
-    jae .bad
-    lea rax,[files_usb_handles]
+    lea rax,[files_ifaces]
+    cmp qword [rax+rbx*8],0
+    je .bad
+    lea rax,[files_slot_handles]
     mov rdi,[rax+rbx*8]
     call files_get_usb
-    lea rax,[files_usb_ifaces]
+    lea rax,[files_ifaces]
     mov rax,[rax+rbx*8]
     cmp rax,[files_sfs]
+    jne .bad
+    ; A hot-plugged device may reuse both handle and interface addresses.
+    ; Require the same path, including its final End Entire node.
+    lea rdi,[files_paths]
+    shl ebx,FILES_DP_SHIFT
+    add rdi,rbx
+    mov rsi,[files_dp]
+    mov ecx,[files_dp_size]
+    repe cmpsb
     je .out
 .bad:
     mov qword [files_sfs],0
@@ -485,19 +580,34 @@ files_check_info:
     ret
 
 ; Convert at most 255 printable ASCII bytes to a root-relative UTF-16 path.
-; Accept a single optional 0:/ through 9:/ prefix. Reject wildcard syntax,
-; empty components, traversal and trailing dots/spaces. One leading separator
-; and a final list slash are OK.
+; Accept one optional 0:/ to 9:/ or D0:/ to D9:/ prefix. Reject wildcards,
+; empty components, traversal, trailing dots and leading or trailing spaces.
+; One leading separator and a final list slash are OK.
 files_make_path:
     test rdi,rdi
     jz .bad
     mov dword [files_slot],0
+    mov al,[rdi]
+    or al,32
+    cmp al,'d'
+    jne .numeric
+    movzx eax,byte [rdi+1]
+    sub eax,'0'
+    cmp eax,9
+    ja .path
+    cmp byte [rdi+2],':'
+    jne .path
+    add eax,FILES_USB_MAX+1            ; D0..D9 map to slots 10..19
+    inc rdi
+    jmp .prefix
+.numeric:
     movzx eax,byte [rdi]
     sub eax,'0'
     cmp eax,9
     ja .path
     cmp byte [rdi+1],':'
     jne .path
+.prefix:
     mov [files_slot],eax
     add rdi,2
     cmp byte [rdi],'/'
@@ -528,6 +638,11 @@ files_make_path:
     jb .bad
     cmp al,126
     ja .bad
+    cmp al,' '
+    jne .symbol
+    cmp r8,r9                          ; avoid FAT trimming a component
+    je .bad
+.symbol:
     cmp al,'/'
     je .slash
     cmp al,'\'
@@ -589,12 +704,13 @@ files_dp_guid: dd 0x09576e91
     db 0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b
 files_k_boot: db '0: boot USB',10,0
 files_k_usb: db ': USB volume',10,0
-files_k_path: db 'Invalid USB path.',0
-files_k_volume: db 'USB volume unavailable.',0
-files_k_open: db 'Cannot open this USB path.',0
+files_k_disk: db ': non-USB volume',10,0
+files_k_path: db 'Invalid file path.',0
+files_k_volume: db 'Volume unavailable.',0
+files_k_open: db 'Cannot open this path.',0
 files_k_dir: db 'Expected a directory.',0
 files_k_file: db 'Expected a text file.',0
-files_k_read: db 'USB read failed.',0
+files_k_read: db 'File read failed.',0
 files_k_binary: db 'Binary data. Select a text file.',0
 files_k_empty_dir: db '[empty directory]',0
 files_k_empty_file: db '[empty file]',0
@@ -605,16 +721,21 @@ files_k_more: db 10,'[truncated]',0
 alignb 8
 files_slot: resd 1
 files_nusb: resd 1
+files_ndisk: resd 1
+files_dp_size: resd 1
 files_count: resq 1
 files_handles: resq 1
 files_dp: resq 1
 files_sfs: resq 1
-files_usb_ifaces: resq FILES_USB_MAX
-files_usb_handles: resq FILES_USB_MAX
+files_ifaces: resq FILES_EXTRA_MAX
+files_slot_handles: resq FILES_EXTRA_MAX
+files_paths: resb FILES_EXTRA_MAX << FILES_DP_SHIFT
 files_bytes: resq 1
 files_size: resq 1
 files_buf: resb FILES_INFO_CAP
 files_path: resw 257
+files_scanned: resb 1
+files_usb_node: resb 1
 files_ok: resb 1
 files_text: resb FILES_CAP+1
 %endmacro

@@ -265,6 +265,10 @@ M3B_NS_ON
 %include "net/ipv4_icmp.inc"
 %include "net/udp_dhcp.inc"
 %include "net/tcp_client.inc"
+%ifdef X570E_DIRECT
+%include "x570e/dns.inc"
+%include "x570e/web.inc"
+%endif
 %include "net/tcp.inc"
 %include "net/http_openai.inc"
 %include "load/http_get.inc"

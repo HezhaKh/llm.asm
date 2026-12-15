@@ -761,7 +761,7 @@ ds_mark: db '>_',0
 ds_brand: db 'llm.asm',0
 ds_model: db '/  Qwen3.5',0
 ds_device: db 'RTX PRO 5000',0
-ds_offline: db '[OFFLINE]',0
+ds_offline: db '[LOCAL]',0
 ds_heading: db 'Conversation',0
 ds_live: db '     LIVE',0
 ds_older: db '  HISTORY',0

@@ -1,6 +1,6 @@
 """Binary audit of a BM-B image (09-bmb-design 2.3), extending the BM-A nvprobe audit.
 
-usage: bmb_audit.py STEP EFI [--fw 610|570] [--probe] [--engine MANIFEST_DIR] [--x570e]
+usage: bmb_audit.py STEP EFI [--fw 610|570] [--probe] [--engine MANIFEST_DIR] [--x570e [--direct]]
 
 Re-assembles the image with a NASM symbol map (same bytes, checked), then
 disassembles .text with two disassemblers and checks:
@@ -14,11 +14,13 @@ disassembles .text with two disassemblers and checks:
     only from S4);
   - --x570e with --engine only: the separate diagnostic handle opens the
     existing PRO5000.LOG at the boot volume root, seeks to EOF and writes
-    from the trace buffer. No other writable file handle is allowed. Display
-    discovery resolves the GOP path to its PCI parent and reads three
-    configuration dwords from offset zero through a separate PCI handle.
+    from the trace buffer. Display discovery resolves the GOP path to its
+    PCI parent. Display discovery and device inventory each read only the
+    first three configuration dwords through their own PCI handles. USB
+    inventory uses only the device descriptor getter.
     The file browser uses the Simple File System protocol and read-only
-    files. Tiny C dispatches only through its bounded, fixed opcode table.
+    files. A separate save handle can create a new TXT document in the
+    boot USB root. Tiny C dispatches only through its bounded, fixed opcode table.
   - every gpu_wr32 call site with its offset and value against this step's
     allow-list, and the allow-list table bytes against the step inventory and
     the design 2.2 deny ranges;
@@ -48,7 +50,8 @@ disassembles .text with two disassemblers and checks:
     consumer pointers and http_handle_chat's engine pointer; indirect jumps in
     m3_enter (blob entry) and m3_gen (blob generate); AllocatePages/FreePages in
     load_one and the M3 blob loader; firmware through net_snp_efi only from
-    net_snp_* (LoadImage/StartImage only in net_snp_load_ipxe). Beyond the
+    net_snp_* (LoadImage/StartImage only in net_snp_load_ipxe, excluded from
+    --direct images along with DisconnectController). Beyond the
     plain image: gpu_rd32/gpu_wr32 sites and PciIo Mem.Read/Write sites
     unchanged; m2_submit gains only eh_submit; fb_page gains only eh_fb_page;
     the embedded blob equals build/m3blob/m3_blob.bin and its code has no
@@ -81,7 +84,8 @@ fw = sys.argv[sys.argv.index("--fw") + 1] if "--fw" in sys.argv else re.search(r
 probe = "--probe" in sys.argv
 x570e = "--x570e" in sys.argv
 profile = ["-DX570E"] if x570e else []
-if x570e and "--direct" in sys.argv:
+direct = x570e and "--direct" in sys.argv
+if direct:
     profile.append("-DX570E_DIRECT")
 # --engine DIR: an M3/M5 image (bmb.asm -DBMB_ENGINE, gb20x_m3_bmb.inc); DIR holds
 # its manifest (make m3hw: build/bmload-m3hw; make m5hw: build/bmload-m5hw).
@@ -294,7 +298,12 @@ def efi_sites(reach, addr, func_of, trace=False):
         glob[addr["trace_root"]] = "LogRoot"
         glob[addr["trace_file"]] = "LogFile"
         glob[addr["desk_pci_io"]] = "DeskPci"
+        glob[addr["env_pci_io"]] = "EnvPci"
+        glob[addr["peripheral_io"]] = "UsbDescriptor"
         glob[addr["files_sfs"]] = "BrowserSFS"
+        glob[addr["save_fs"]] = "SaveSFS"
+        glob[addr["save_root"]] = "SaveRoot"
+        glob[addr["save_file"]] = "SaveFile"
     regsrc, sites = {}, []
     for i, (a, t) in enumerate(reach):
         m = re.match(r"mov (rdi|rax), qword ptr \[rip \+ 0x[0-9a-f]+\] # 0x([0-9a-f]+)", t)
@@ -316,6 +325,129 @@ def efi_sites(reach, addr, func_of, trace=False):
     return sites
 
 
+def audit_chat_actions():
+    """The keyboard dispatcher can issue commands. Model actions must ask first."""
+    branches = [(i, a, m[1], int(m[2], 16)) for i, (a, t) in enumerate(reach)
+                if (m := re.match(r"(call|j\w+|loop\w*) 0x([0-9a-f]+)$", t))]
+
+    def callers(name):
+        start = addr[name]
+        stop = min(a for k, a in addr.items() if "." not in k and a > start)
+        bypass = [(hex(a), op) for _, a, op, target in branches
+                  if not start <= a < stop and start < target < stop]
+        check(not bypass, f"X570-E: no branches into the middle of {name} {bypass}")
+        return [(func_of(a), op, i) for i, a, op, target in branches if target == start]
+
+    for name, prompt, width in (("save_text", "act_create", 6), ("act_fetch", "act_http", 5)):
+        calls = callers(name)
+        check(sorted((f, op) for f, op, _ in calls) == [("act_try", "call"), ("chat_dispatch", "call")],
+              f"X570-E: only keyboard commands and local chat actions can call {name}")
+        w = next(([t for _, t in reach[i - width:i]] for f, _, i in calls if f == "act_try"), [])
+        check(len(w) == width and rip_arg(w[0], "lea rdi,", prompt)
+              and w[1:4] == [f"call 0x{addr['act_confirm']:x}", "test eax, eax", f"je 0x{addr['act_try.declined']:x}"]
+              and rip_arg(w[4], "mov rdi, qword ptr", "act_argument")
+              and (width == 5 or rip_arg(w[5], "mov rsi, qword ptr", "act_body")),
+              f"X570-E: a model request for {name} must pass act_confirm first")
+    if direct:
+        calls = callers("web_fetch")
+        check([(f, op) for f, op, _ in calls] == [("act_fetch", "call")],
+              "X570-E: only act_fetch can invoke the web client")
+        web = [t for a, t in reach if addr["web_fetch"] <= a < addr["web_drop"] and t]
+        url = f"call 0x{addr['web_url']:x}"
+        use = f"call 0x{addr['tcpc_connect']:x}"
+        start = web.index(url) if url in web else -1
+        end = web.index(use) if use in web else -1
+        check(0 <= start < end and web.count(use) == 1
+              and web[start:start+7] == [url, "test eax, eax", f"je 0x{addr['web_fetch.out']:x}", "mov edi, eax",
+                                          f"call 0x{addr['web_public_ip']:x}", "test eax, eax",
+                                          f"je 0x{addr['web_fetch.blocked']:x}"]
+              and web[end-2] == "mov esi, 0x50" and rip_arg(web[end-1], "lea rdx,", "web_consume"),
+              "X570-E: web_fetch checks the URL and public address before connecting on HTTP port 80")
+
+
+def audit_save_text():
+    """Pin the boot USB writer separately from the browser and diagnostic log."""
+    ops = [(f, t) for _, f, t, _ in sites if f.startswith("save_") or t.startswith("Save")]
+    expected = ["SaveSFS+8", "SaveRoot+8", "SaveRoot+8", "SaveFile+64", "SaveFile+40",
+                "SaveFile+80", "SaveFile+16", "SaveRoot+16"]
+    check(ops == [("save_text", t) for t in expected], f"X570-E: document firmware calls {ops}")
+
+    # Resolve image-relative addresses back to named operands. Ignore empty
+    # continuation lines from objdump's wrapping of long instructions.
+    names = {a: k for k, a in addr.items() if k.startswith("save_") or k in
+             ("sfs", "loaded_image", "files_sfs", "files_usb_node", "files_get_usb", "efi_call", "file_info_guid")}
+    names.update({addr["save_info"] + 8: "size", addr["save_info"] + 72: "attributes",
+                  addr["save_info"] + 80: "filename", addr["save_path"] + 2: "basename"})
+    start = addr["save_text"]
+    stop = min(a for k, a in addr.items() if "." not in k and a > start)
+    code = []
+    for a, t in reach:
+        if not start <= a < stop or not t:
+            continue
+        branch = re.match(r"(call|j\w+|loop\w*) 0x([0-9a-f]+)$", t)
+        if branch:
+            target = names.get(int(branch[2], 16), "?")
+            t = branch[1] + " " + target.removeprefix("save_text.")
+        elif ptr(t) in names:
+            t = re.sub(r"\[rip \+ 0x[0-9a-f]+\]", "[" + names[ptr(t)] + "]", t.split(" #")[0])
+        code.append(t)
+
+    def has(*sequence):
+        return any(code[i:i + len(sequence)] == list(sequence) for i, t in enumerate(code) if t == sequence[0])
+
+    check(has("lea rdi, [save_path]", "mov ax, 0x5c", "stos word ptr es:[rdi], ax")
+          and has("cmp al, 0x2e", "je extension", "cmp ecx, 0x8", "jae result",
+                  "cmp al, 0x5f", "je put", "cmp al, 0x2d", "je put",
+                  "cmp al, 0x30", "jb result", "cmp al, 0x39", "jbe put", "and al, 0xdf",
+                  "cmp al, 0x41", "jb result", "cmp al, 0x5a", "ja result")
+          and has("jmp stem", "test ecx, ecx", "je result")
+          and has("cmp byte ptr [rsi], 0x0", "jne result", "movabs rax, 0x5400580054002e",
+                  "stos qword ptr es:[rdi], rax", "xor eax, eax", "stos word ptr es:[rdi], ax"),
+          "X570-E: save path has a root slash, a 1-8 character stem and a fixed UTF-16 .TXT suffix")
+    check(has("lea rdx, [save_buf]", "xor r13d, r13d", "mov al, byte ptr [r12+r13*1]",
+              "test al, al", "je checked", "cmp r13d, 0x4000", "jae result",
+              "cmp al, 0x9", "je copy", "cmp al, 0xa", "je copy", "cmp al, 0x20", "jb result",
+              "cmp al, 0x7e", "ja result", "mov byte ptr [rdx+r13*1], al", "inc r13d", "jmp body",
+              "test r13d, r13d", "je result"),
+          "X570-E: save snapshots 1-16384 printable bytes, tabs or line feeds")
+    check(has("mov rax, qword ptr [loaded_image]", "test rax, rax", "je result",
+              "mov rdi, qword ptr [rax + 0x18]", "call files_get_usb",
+              "mov rax, qword ptr [files_sfs]", "test rax, rax", "je result",
+              "cmp rax, qword ptr [sfs]", "jne result", "cmp byte ptr [files_usb_node], 0x1", "jne result",
+              "mov qword ptr [save_fs], rax", "mov qword ptr [save_root], 0x0",
+              "mov rdi, qword ptr [save_fs]", "lea rsi, [save_root]", "mov rax, qword ptr [rdi + 0x8]",
+              "call efi_call", "test rax, rax", "jne result", "cmp qword ptr [save_root], 0x0", "je result"),
+          "X570-E: save resolves the boot device again and requires both original SFS and USB path")
+    handle = ("mov rdi, qword ptr [save_root]", "lea rsi, [save_file]", "lea rdx, [save_path]")
+    open_call = ("xor r8d, r8d", "mov rax, qword ptr [rdi + 0x8]", "call efi_call", "test rax, rax")
+    check(has("mov qword ptr [save_file], 0x0", *handle, "mov ecx, 0x1", *open_call,
+              "jne lookup", "cmp qword ptr [save_file], 0x0", "je close_root",
+              "lea rbx, [save_k_exists]", "jmp close_file", "movabs rdx, 0x800000000000000e",
+              "cmp rax, rdx", "jne close_root", "cmp qword ptr [save_file], 0x0", "jne close_root",
+              "lea rbx, [save_k_error]", *handle, "movabs rcx, 0x8000000000000003", *open_call,
+              "jne close_root", "cmp qword ptr [save_file], 0x0", "je close_root"),
+          "X570-E: CREATE requires EFI_NOT_FOUND on the same root and path after a read-only lookup")
+    check(has("lea rdi, [save_info]", "mov rax, 0xffffffffffffffff", "mov ecx, 0x200",
+              "rep stos qword ptr es:[rdi], rax", "mov qword ptr [save_bytes], 0x1000",
+              "mov rdi, qword ptr [save_file]", "lea rsi, [file_info_guid]", "lea rdx, [save_bytes]",
+              "lea rcx, [save_info]", "mov rax, qword ptr [rdi + 0x40]", "call efi_call",
+              "test rax, rax", "jne close_file", "mov rax, qword ptr [save_bytes]",
+              "cmp rax, 0x1000", "ja close_file", "lea rdx, [r15 + 0x50]", "cmp rax, rdx", "jb close_file",
+              "cmp qword ptr [save_info], rax", "ja close_file", "cmp qword ptr [save_info], rdx", "jb close_file",
+              "cmp qword ptr [size], 0x0", "jne close_file", "test qword ptr [attributes], 0xffffffffffffffdf",
+              "jne close_file", "lea rsi, [basename]", "lea rdi, [filename]", "mov rcx, r15",
+              "repz cmps byte ptr ds:[rsi], byte ptr es:[rdi]", "jne close_file", "xor r14d, r14d"),
+          "X570-E: save checks GetInfo length, zero size, regular attributes and exact name before Write")
+    check(has("xor r14d, r14d", "mov rax, r13", "sub rax, r14", "mov qword ptr [save_bytes], rax",
+              "mov rdi, qword ptr [save_file]", "lea rsi, [save_bytes]", "lea rdx, [save_buf]", "add rdx, r14",
+              "mov rax, qword ptr [rdi + 0x28]", "call efi_call", "test rax, rax", "jne close_file",
+              "mov rax, qword ptr [save_bytes]", "test rax, rax", "je close_file", "add r14, rax",
+              "jb close_file", "cmp r14, r13", "jb write", "ja close_file",
+              "mov rdi, qword ptr [save_file]", "mov rax, qword ptr [rdi + 0x50]", "call efi_call",
+              "test rax, rax", "jne close_file"),
+          "X570-E: document writes use only the remaining snapshot bytes and require progress and flush")
+
+
 trace = x570e and bool(engine)
 sites = efi_sites(reach, addr, func_of, trace=trace)
 print("efi_call sites by object+slot (count):")
@@ -333,7 +465,12 @@ if trace:
     allowed["LogRoot"] = {8, 16}                  # Open, Close
     allowed["LogFile"] = {16, 40, 48, 56, 80}    # Close, Write, GetPosition, SetPosition, Flush
     allowed["DeskPci"] = {48}                     # Pci.Read only
+    allowed["EnvPci"] = {48}                      # Pci.Read only
+    allowed["UsbDescriptor"] = {48}               # EFI_USB_IO_PROTOCOL.GetDeviceDescriptor only
     allowed["BrowserSFS"] = {8}                   # OpenVolume only
+    allowed["SaveSFS"] = {8}                      # OpenVolume only
+    allowed["SaveRoot"] = {8, 16}                 # Open, Close
+    allowed["SaveFile"] = {16, 40, 64, 80}        # Close, Write, GetInfo, Flush
     allowed["BootServices"].add(184)              # LocateDevicePath, pinned below to desk_find_display
 if engine:
     pages = sorted({(f, t) for _, f, t, _ in sites if t in ("BootServices+40", "BootServices+48")})
@@ -360,6 +497,8 @@ check(all(any("mov edx, 0x400" == x for x in w) for w in bmr), "bm_restore disab
 opens = [w for a, f, t, w in sites if t == "File+8"]
 check(opens and all(any(x == "mov ecx, 0x1" for x in w) for w in opens), f"File.Open read-only ({len(opens)} sites)")
 if trace:
+    audit_chat_actions()
+    audit_save_text()
     # Check exact sites and adjacent argument setup, including the file handle
     # returned by Open. Plain S9 and other engines have no log protocol slots.
     log_sites = [(f, t, w) for _, f, t, w in sites if t.startswith(("LogRoot+", "LogFile+"))]
@@ -403,24 +542,55 @@ if trace:
           and rip_arg(w[-2], "mov rax, qword ptr", "bs")
           and w[-1] == "mov rax, qword ptr [rax + 0xb8]",
           "X570-E: only desk_find_display uses LocateDevicePath to resolve the GOP's PCI parent")
-    display = [(f, w) for _, f, t, w in sites if t == "DeskPci+48"]
-    w = display[0][1] if display else []
-    check(len(display) == 1 and display[0][0] == "desk_find_display" and len(w) >= 8
-          and rip_arg(w[-8], "mov rdi, qword ptr", "desk_pci_io")
-          and w[-7] == "test rdi, rdi" and w[-6].startswith(("je ", "jz "))
-          and w[-5:-2] == ["mov esi, 0x2", "xor edx, edx", "mov ecx, 0x3"]
-          and rip_arg(w[-2], "lea r8,", "desk_cfg")
-          and w[-1] == "mov rax, qword ptr [rdi + 0x30]",
-          "X570-E: desk_find_display reads only PCI configuration bytes 0-11 into desk_cfg")
+    for protocol, caller, prefix in (("DeskPci", "desk_find_display", "desk"), ("EnvPci", "env_devices", "env")):
+        reads = [(f, w) for _, f, t, w in sites if t == protocol + "+48"]
+        w = reads[0][1] if reads else []
+        check(len(reads) == 1 and reads[0][0] == caller and len(w) >= 8
+              and rip_arg(w[-8], "mov rdi, qword ptr", prefix + "_pci_io")
+              and w[-7] == "test rdi, rdi" and w[-6].startswith(("je ", "jz "))
+              and w[-5:-2] == ["mov esi, 0x2", "xor edx, edx", "mov ecx, 0x3"]
+              and rip_arg(w[-2], "lea r8,", prefix + "_cfg")
+              and w[-1] == "mov rax, qword ptr [rdi + 0x30]",
+              f"X570-E: {caller} reads only PCI configuration bytes 0-11 into {prefix}_cfg")
+
+    # Pci.Read and UsbGetDeviceDescriptor happen to share a slot number.
+    # Verify the protocol that supplied each interface and the output buffer.
+    for caller, prefix, guid, guid_bytes, handle, slot in (
+        ("env_devices", "env", "pci_io_guid", "00b2f54cb868a54c9eecb23e3f50029a", "env_pci_io", "EnvPci+48"),
+        ("peripheral_report", "peripheral", "peripheral_guid", "d6682f2bd20ccf448e8bbba20b1b5b75",
+         "peripheral_io", "UsbDescriptor+48"),
+    ):
+        ops = [(t, w) for _, f, t, w in sites if f == caller or t == slot]
+        check([t for t, _ in ops] == ["BootServices+312", "BootServices+152", slot, "BootServices+72"]
+              and all(f == caller for _, f, t, _ in sites if t == slot),
+              f"X570-E: {caller} only locates, queries, reads and releases the handle list")
+        offset = addr[guid] - BASE
+        scan = next((w for t, w in ops if t == "BootServices+312"), [])
+        get = next((w for t, w in ops if t == "BootServices+152"), [])
+        check(img[offset:offset + 16] == bytes.fromhex(guid_bytes)
+              and len(scan) >= 7 and scan[-7] == "mov edi, 0x2"
+              and rip_arg(scan[-6], "lea rsi,", guid) and scan[-5] == "xor edx, edx"
+              and rip_arg(scan[-4], "lea rcx,", prefix + "_count")
+              and rip_arg(scan[-3], "lea r8,", prefix + "_handles")
+              and len(get) >= 4 and rip_arg(get[-4], "lea rsi,", guid)
+              and rip_arg(get[-3], "lea rdx,", handle),
+              f"X570-E: {caller} uses {guid} for both LocateHandleBuffer and HandleProtocol")
+    w = next((w for _, _, t, w in sites if t == "UsbDescriptor+48"), [])
+    check(len(w) >= 5 and rip_arg(w[-5], "mov rdi, qword ptr", "peripheral_io")
+          and rip_arg(w[-4], "lea rsi,", "peripheral_desc")
+          and w[-3:-1] == ["mov rax, qword ptr [rdi + 0x30]", "test rax, rax"]
+          and w[-1].startswith(("je ", "jz ")),
+          "X570-E: USB inventory reads only a device descriptor into peripheral_desc")
 
     browser = [(f, t, w) for _, f, t, w in sites if f.startswith("files_") or t.startswith("BrowserSFS+")]
     expected = [("files_scan", "BootServices+312"), ("files_scan", "BootServices+72"),
                 ("files_get_usb", "BootServices+152"), ("files_get_usb", "BootServices+152"),
+                ("files_select", "BootServices+152"),
                 ("files_access", "BrowserSFS+8"), ("files_access", "File+8"),
                 ("files_access", "File+64"), ("files_access", "File+32"), ("files_access", "File+32")]
     actual = [(f, t) for f, t, _ in browser]
     check(Counter(actual) == Counter(expected), f"X570-E: browser filesystem and protocol operations {actual}")
-    handles = [w for _, t, w in browser if t == "BootServices+152"]
+    handles = [w for f, t, w in browser if f == "files_get_usb" and t == "BootServices+152"]
     scan = next((w for _, t, w in browser if t == "BootServices+312"), [])
     check(len(scan) >= 7 and rip_arg(scan[-6], "lea rsi,", "sfs_guid")
           and len(handles) == 2 and all(len(w) >= 4 for w in handles)
@@ -429,6 +599,23 @@ if trace:
           and rip_arg(handles[1][-4], "lea rsi,", "sfs_guid")
           and rip_arg(handles[1][-3], "lea rdx,", "files_sfs"),
           "X570-E: browser enumerates filesystems and queries DevicePath then SimpleFileSystem")
+    w = next((w for f, t, w in browser if f == "files_select" and t == "BootServices+152"), [])
+    boot = [t for a, t in reach if addr["files_select"] <= a < addr["files_select.unavailable"]]
+    reject = [t for a, t in reach if addr["files_select.unavailable"] <= a < addr["files_select.other"]]
+    fail = f"0x{addr['files_select.unavailable']:x}"
+    check(len(w) >= 10 and rip_arg(w[-10], "mov rax, qword ptr", "loaded_image")
+          and w[-9:-5] == ["test rax, rax", f"je {fail}", "mov rdi, qword ptr [rax + 0x18]", "test rdi, rdi"]
+          and w[-5] == f"je {fail}"
+          and rip_arg(w[-4], "lea rsi,", "sfs_guid")
+          and rip_arg(w[-3], "lea rdx,", "files_sfs")
+          and len(boot) >= 7 and boot[-7:-4] == [f"call 0x{addr['efi_call']:x}", "test rax, rax", f"jne {fail}"]
+          and rip_arg(boot[-4], "mov rax, qword ptr", "files_sfs")
+          and rip_arg(boot[-3], "cmp rax, qword ptr", "sfs")
+          and boot[-2:] == [f"jne {fail}", "ret"]
+          and len(reject) == 3 and reject[0] == "xor eax, eax"
+          and rip_arg(reject[1], "mov qword ptr", "files_sfs") and "], rax" in reject[1]
+          and reject[2] == "ret",
+          "X570-E: boot SFS is reacquired on LoadedImage.DeviceHandle and compared to the original")
     w = next((w for _, t, w in browser if t == "BrowserSFS+8"), [])
     check(len(w) >= 6 and w[-6] == f"call 0x{addr['files_select']:x}"
           and rip_arg(w[-5], "mov rdi, qword ptr", "files_sfs")
@@ -853,6 +1040,8 @@ if engine:
     # FreePool, HandleProtocol, LocateDevicePath, LoadImage, StartImage, Stall, Connect/DisconnectController,
     # LocateHandleBuffer; SNP Start, Stop, Initialize, Shutdown, ReceiveFilters, GetStatus, Transmit, Receive.
     ok_ns = {"BootServices": {72, 152, 184, 200, 208, 248, 264, 272, 312}, "SNP": {8, 16, 24, 40, 48, 88, 96, 104}}
+    if direct:
+        ok_ns["BootServices"] -= {200, 208, 272}
     # The NIC's own PciIo (a HandleProtocol result, not [pci_io]): Pci.Read and GetLocation in net_snp_pci_id.
     nic_pci = {("net_snp_pci_id", "?+48"), ("net_snp_pci_id", "?+112")}
     snp_funcs = set(re.findall(r"^([A-Za-z_]\w*):", (root / "drivers/net_snp/snp.inc").read_text(), re.M))
@@ -861,7 +1050,12 @@ if engine:
     check(ns and not bad_ns, f"engine: net_snp_efi only from drivers/net_snp/snp.inc, BootServices/SNP slots in its "
           f"allow-list, NIC PciIo Pci.Read/GetLocation only in net_snp_pci_id {bad_ns}")
     li = sorted({x[1] for x in ns if x[2] in ("BootServices+200", "BootServices+208")})
-    check(li == ["net_snp_load_ipxe"], f"engine: LoadImage/StartImage only in net_snp_load_ipxe (iPXE NIC driver) {li}")
+    if direct:
+        connect = [f for _, f, t in ns if t == "BootServices+264"]
+        check(not li and "net_snp_load_ipxe" not in addr and connect == ["net_snp_connect_fw"],
+              "X570-E: only net_snp_connect_fw can bind a NIC, without loading an external driver")
+    else:
+        check(li == ["net_snp_load_ipxe"], f"engine: LoadImage/StartImage only in net_snp_load_ipxe (iPXE NIC driver) {li}")
     # GPU access against the plain S9 image of the same source.
     with tempfile.NamedTemporaryFile(suffix=".efi") as f:
         f.write(plain_img)

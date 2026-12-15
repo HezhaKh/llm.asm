@@ -163,6 +163,9 @@ net_ipv4_rx:
     jne .done
 
 .addr_ok:
+%ifdef X570E_DIRECT
+    push r8                             ; net_arp_update uses r8d for entry age
+%endif
     ; Learn sender MAC into ARP cache (local subnet -> src_ip, else -> gateway)
     mov eax,[net_ip]
     test eax,eax
@@ -182,6 +185,9 @@ net_ipv4_rx:
     call net_arp_update
 
 .dispatch:
+%ifdef X570E_DIRECT
+    pop r8                              ; restore the unicast match for TCP/ICMP
+%endif
     movzx ecx,byte [r13+9]
     mov edi,[r13+12]                    ; src_ip (NBO)
     lea rsi,[r13+r14]                   ; payload ptr
