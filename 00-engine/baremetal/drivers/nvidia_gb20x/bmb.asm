@@ -2211,8 +2211,7 @@ chk_statq:
     call queue_pop
     test rax,rax
     jz .none
-    shl eax,12                          ; queue_pop returns 4 KiB pages copied
-    mov [last_event_len],eax
+    mov [last_event_len],eax            ; queue_pop returns padded bytes, not slots
     mov eax,[rx_wire+16+12]             ; RPC function
     mov [last_event],eax
     show k_event,eax,4

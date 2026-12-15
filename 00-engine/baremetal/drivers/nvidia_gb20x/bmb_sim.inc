@@ -33,6 +33,7 @@
 ;  30 S9: every golden channel shape refused 0x1F (M2 step 5 after four tries)
 ;  31 S9: the W13 BAR1 block write is ignored (BAR1 stays virtual: no live console)
 ;  37/38 X570E: wrong usable VRAM / BAR1 too small, stop before B1
+;  39/40 X570E: SET_PD error result / truncated echo, both stop at M2 step 10
 ; S9 channel allocs follow the S9 HW RESULT (22:51:15Z) and S9w: GSP refused
 ; the golden channel with sysmem descriptors (0x1F); the sim requires
 ; (internalFlags & 0x3C) == 0x14 (error/ECC notifier types NONE), engineType ==
@@ -798,7 +799,7 @@ sim_rm_rpc:
     cmp eax,RPC_FN_FREE
     je .free
 %if BMB_STEP >= 9
-    cmp eax,RPC_FN_SET_PD
+    cmp eax,RPC_SET_PD
     je .setpd
 %endif
     say k_sim_rm_unknown
@@ -806,6 +807,8 @@ sim_rm_rpc:
 %if BMB_STEP >= 9
 .setpd:
     ; rpc_set_page_directory_v: physAddress +16, numEntries +24, flags +28, hVASpace +32.
+    cmp dword [sim_body_len],SET_PD_BYTES
+    jne .setpd_bad
     mov eax,[sim_body+32]
     call sim_find
     jz .setpd_bad
@@ -819,8 +822,21 @@ sim_rm_rpc:
 .setpd_bad:
     mov dword [sim_res],0x1f            ; NV_ERR_INVALID_ARGUMENT as rpc_result
 .setpd_echo:
-    mov ecx,RPC_FN_SET_PD
+    mov ecx,RPC_SET_PD
+%ifdef X570E
+    ; The PRO 5000 returns only the RPC header for this command. The
+    ; generic S9 test below still exercises a complete echoed body.
+    lea rsi,[sim_body]
+    xor edx,edx
+%if BMB_FAULT == 39
+    mov dword [sim_res],0x1f
+%elif BMB_FAULT == 40
+    mov edx,8                           ; neither a header-only ACK nor a full echo
+%endif
+    jmp sim_post
+%else
     jmp .echo
+%endif
 %endif
 .static:
     lea rsi,[sim_static]
@@ -1026,7 +1042,13 @@ sim_find:
 %define SC_BYTES 64
 %define SIM_MAXCH 4
 %define SIM_SFB_BYTES 0x1e12c0            ; GMMU static info as HW S9q: 61590 packets
-%define SIM_RL_GR 1                     ; sim_di: GR0 on runlist 1
+%ifdef X570E
+%define SIM_RL_GR 0                     ; observed on the PRO 5000
+%define SIM_SYS_INST 1                  ; first golden channel accepted (shape 4)
+%else
+%define SIM_RL_GR 1
+%define SIM_SYS_INST (BMB_FAULT == 29)
+%endif
 %define SIM_GSP_PDE 0x7bfe00012         ; sim GSP: its page table for [VBASE, +2 MB), in FB
 %define SIM_CTX_SIZE 0x3000             ; every GR context buffer (QEMU arena stays small)
 %define SIM_QMD5_BYTES 384              ; clcec0qmd.h QMDV05_00 spans bits 3071:0
@@ -1049,7 +1071,7 @@ sim_m2_gpfifo_ok:
     mov eax,[sim_body+M_ALLOC_HDR+CH_INST+16]
     cmp eax,M2_ADDR_FBMEM
     je .fb
-%if BMB_FAULT == 29
+%if SIM_SYS_INST
     cmp eax,M2_ADDR_SYSMEM
     je .userd
 %endif

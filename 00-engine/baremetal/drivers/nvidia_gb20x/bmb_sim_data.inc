@@ -197,7 +197,12 @@ sim_static:
 sim_di:
     dd 3,0
     sim_di_entry 0x13,4,'NVDEC0'
+%ifdef X570E
+    sim_di_entry M_ENG_GR0,0,'GR0'
+    sim_di_entry M_ENG_COPY0,0,'CE0'
+%else
     sim_di_entry M_ENG_GR0,1,'GR0'
     sim_di_entry M_ENG_COPY0,2,'CE0'
+%endif
 SIM_DI_BYTES equ $-sim_di
 %endif

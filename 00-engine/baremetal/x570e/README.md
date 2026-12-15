@@ -30,6 +30,8 @@ Options **1** and **3** leave this file alone. Local prompts, generated replies 
 
 The logger appends only to the existing file on the boot volume. It flushes completed lines and full 4 KiB buffers and stops at 64 MiB or on an I/O failure. A hard reset, stalled firmware or a disconnected USB can lose the last messages. If logging is unavailable the engine can still run. Removing the log file disables logging. Create an empty `PRO5000.LOG` at the same location to enable it again.
 
+On the 48 GB card, a successful page-directory setup can produce `event 0036 len 00000020 result 00000000`. This is a complete 32-byte acknowledgement. Older builds incorrectly stopped at `M2 FAIL at step 10` when the firmware omitted the 48-byte request body from the reply. In the latest log section, look for `alloc class A06C` next and `M2 ok` after the compute and copy tests.
+
 ### Firmware checks
 
 - The [NVIDIA PCI table](https://download.nvidia.com/XFree86/Linux-x86_64/580.126.09/README/supportedchips.html) lists the 48 GB and 72 GB PRO 5000 under the same PCI device. The profile skips subdevice `227a` and checks GB202 identity, framebuffer size and BAR1 coverage before proceeding.
@@ -83,7 +85,9 @@ python3 x570e/build.py --nvidia /path/to/open-gpu-kernel-modules-610.43.02 \
 sudo apt-get install qemu-system-x86 ovmf dosfstools xorriso
 python3 tests/test_x570e_boot.py --keys 3221 --missing-log --simulate-pro
 python3 tests/bmb_sim_suite.py --fw 610 --synth --jobs 2 \
-  --only s9-x570e x570e-vram x570e-bar s9
+  --only s9-x570e s9-x570e-error s9-x570e-short s8-fault-26 x570e-vram x570e-bar s9
 ```
 
-The first test boots each menu item under QEMU's Zen 2 CPU model on a disposable writable image. It checks that only option 2 appends diagnostics, earlier attempts survive reboot, and the loader can run without a log file. A simulated device tests the real PRO model read and hash, then injects a GSP failure with the console suppressed. The test checks the saved log before the RAM log replays. The second test checks simulated GPU startup, compute, copy, teardown and rejection of unsupported VRAM or BAR size. Neither test proves that a physical GPU can run inference.
+The first test boots each menu item under QEMU's Zen 2 CPU model on a disposable writable image. It checks that only option 2 appends diagnostics, earlier attempts survive reboot, and the loader can run without a log file. Two simulated boots verify the real model file. One injects a GSP failure with the console suppressed and checks the saved log before replay. The other reproduces the PRO 5000 acknowledgement and checks that M2 runs through compute and copy.
+
+The second test checks simulated GPU startup, teardown and rejection of unsupported VRAM or BAR size. It covers both a status-only page-directory reply and a full echo, rejects a partial echo or firmware error, and verifies that an allocation still requires a reply body. Physical GPU inference requires a hardware test.

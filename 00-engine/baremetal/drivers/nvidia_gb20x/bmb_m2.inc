@@ -72,7 +72,6 @@
 %define M2_QMD5_TYPE_BIT 151
 %define M2_QMD5_REGS_BIT 1128
 
-%define RPC_FN_SET_PD 54                ; rpc_global_enums.h:64
 %define M2_CL_GPFIFO 0xc96f             ; clc96f.h:27 BLACKWELL_CHANNEL_GPFIFO_A (tinygrad ip.py:390)
 %define M2_CL_COMPUTE 0xcec0            ; clcec0.h:27 BLACKWELL_COMPUTE_B
 %define M2_CL_3D 0xce97                 ; clce97.h:27 BLACKWELL_B (GB202 GR classes: g_gpu_class_list.c:2884-2904)
@@ -178,7 +177,6 @@
 %define RP_HI 24
 %define RP_NLEVELS 32
 %define RP_LEVEL 40                     ; 24-byte levels: physAddress, size, aperture, pageShift
-%define SPD_BYTES 48                    ; rpc_set_page_directory_v
 %define GRCTX_BYTES 1664
 %define VAS_FLAGS 4
 %define VAS_SIZE 8
@@ -463,8 +461,8 @@ m2_run:
     mov dword [m_tx+40],1                       ; subDeviceId (ip.py:624)
     mov dword [m_tx+44],-1
     say k_m2_setpd
-    mov edx,SPD_BYTES
-    mov ecx,RPC_FN_SET_PD
+    mov edx,SET_PD_BYTES
+    mov ecx,RPC_SET_PD
     call m_rpc
     test eax,eax
     jz .fail

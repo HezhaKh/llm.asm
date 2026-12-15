@@ -457,7 +457,7 @@ m_rpc:
     push rbx
     push r12
     mov ebx,ecx
-    mov r12d,edx                        ; minimum expected reply body bytes
+    mov r12d,edx                        ; request bytes, normally also the minimum reply body
     ; Zero rx_wire (48-byte wire+RPC header + expected body) so a short reply never sees stale bytes.
     lea rdi,[rx_wire]
     lea ecx,[r12+48]
@@ -510,14 +510,33 @@ m_rpc:
     mov eax,[rx_wire+16+16]
     test eax,eax
     jnz .rpc_err
+%if BMB_STEP >= 9
+    ; R610 SET_PAGE_DIRECTORY consumes only the status. The PRO 5000
+    ; acknowledges the full 48-byte request with a 32-byte RPC header.
+    ; Accept that exact form, or the normal full echo, never a partial body.
+    cmp ebx,RPC_SET_PD
+    jne .check_length
+    cmp r12d,SET_PD_BYTES
+    jne .check_length
+    cmp dword [rx_wire+16+8],R610_RPC_size
+    jne .check_length
+    xor r12d,r12d
+.check_length:
+%endif
     lea eax,[r12+32]
     cmp dword [rx_wire+16+8],eax        ; RPC header + body length
-    jb .bad
+    jb .short
     lea eax,[r12+48]
     cmp dword [last_event_len],eax      ; actual wire bytes copied by queue_pop
-    jb .bad
+    jb .short
     mov eax,1
     jmp .out
+.short:
+    show k_m_short,ebx,4
+    show k_m_need,r12d,8
+    show k_m_wire,[last_event_len],8
+    say k_nl
+    jmp .bad
 .not_sent:
     say k_m_not_sent
     jmp .bad
@@ -566,6 +585,9 @@ k_m_bad_di: db 'M1: device info numEntries over 32.',10,0
 k_m_not_sent: db 'M1: RPC not sent (CMDQ full or doorbell refused).',10,0
 k_m_timeout: db 'M1: no reply in 10 s, function ',0
 k_m_status: db ' status ',0
+k_m_short: db 'Short RPC reply, function ',0
+k_m_need: db ' required body bytes ',0
+k_m_wire: db ' received wire bytes ',0
 k_m_alloc: db 'alloc class ',0
 k_m_h: db ' handle ',0
 k_m_ctl: db 'control ',0

@@ -9,7 +9,8 @@ one transcript line per case. Transcripts: build/qemu/<case>.log.
   s2 ... s7             SIM images (edu device), each step's normal end
   iommu-s3              SIM S3 behind intel-iommu (VT-d)
   fault-N               SIM S7 with BMB_FAULT=N: the matching exit path
-  s9-x570e              SIM GB202 with 48 GiB VRAM and a 64 GiB BAR1
+  s9-x570e              SIM PRO 5000, runlist 0, shape 4 and status-only SET_PD
+  s9-x570e-error/short  SET_PD error or partial echo must stop M2 at step 10
   x570e-vram, x570e-bar reject wrong capacity or a 256 MiB aperture before B1
   s7, fault-8..11/16-18 SIM plain S7 = RAM log (BMB_LOG, BMB_LOG_BASE_S=0, so
                         the codes are the probe7 ones): no console output from
@@ -329,15 +330,27 @@ ST_FL = "Falcon regs at offsets 100 700 604 380 384 390 144:"
 ST_FL_ZERO = "%s:" + " 00000000" * 7
 GR_GOLD = ["GR state after the golden object (reads only):"] + GR_ZERO + ["GR state 200 ms later:"]
 GR_DUMP = ["GR state in this dump (reads only):"] + GR_ZERO
+PRO_FINAL = ["M1 PASS (RM objects, readback, free). runlist GR0 00000000 COPY0 00000000", gold(4)]
+PRO_PD = ["golden channel accepted, shape 4", "set page directory (RPC 0036)"]
+for tag, fault, length, status in [("error", 39, 0x20, 0x1f), ("short", 40, 0x28, 0)]:
+    reject = [f"event 0036 len {length:08X} result {status:08X}", "M2 FAIL at step 10"]
+    if tag == "short":
+        reject.append("Short RPC reply, function 0036 required body bytes 00000030 received wire bytes 00000038")
+    log_cases.append((f"s9-x570e-{tag}", f"-DX570E -DBMB_FAULT={fault}", M2_FAIL_OUT, 180,
+                      PRO_PD + reject + M2_END + ["arena freed."],
+                      PRO_FINAL + [f"M2 FAIL step 10 status {status:08X}"] + B10_OK + B12 + [S9_EXIT] + X2,
+                      M1_NEVER + M2_SIM_BAD + ["alloc class A06C", "M2 ok", "M1 FAIL"]))
 log_cases += [
     ("s9-x570e", "-DX570E", "unload ok, GSP halted, bus master off", 100,
      ["FB length 0000000C00000000", "name NVIDIA RTX PRO 5000 Blackwell (static info: same)",
       "FB region 0 base 0000000000000000 limit 0000000BBFFFFFFF reserved 0000000000000000 prot 0",
       "FB region 1 base 0000000BC0000000 limit 0000000BFFFFFFFF reserved 0000000000000000 prot 1",
-      "arch 01B0 impl 02 rev A1", FB_SLAB, VRAM_OK, WALK_OK, "token compute 40010021 copy 40010022",
+      "arch 01B0 impl 02 rev A1", FB_SLAB, VRAM_OK, WALK_OK] + PRO_PD +
+     ["event 0036 len 00000020 result 00000000", "alloc class A06C handle C100000A",
+      "token compute 40000021 copy 40000022",
       "M2 ok: compute and copy channels, semaphores seen, hello kernel 256/256, copy 256/256."]
      + M2_END + ["arena freed."],
-     M2_FINAL + [gold(3), "M2 PASS (channels, semaphores, SM120 hello 256/256, copy 256/256)."] + B10_OK + B12
+     PRO_FINAL + ["M2 PASS (channels, semaphores, SM120 hello 256/256, copy 256/256)."] + B10_OK + B12
      + [S9_EXIT] + X2,
      M1_NEVER + M2_SIM_BAD + ["M2 FAIL", "M1 FAIL", "NOT physical", "GPC0..10", "GPC6..10"]),
     ("s9", "", "unload ok, GSP halted, bus master off", 100,

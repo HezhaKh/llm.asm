@@ -16,12 +16,14 @@ CHECKS = {
     "2": b"no accessible RTX PRO 5000 Blackwell 48 GB",
     "1": b"GGUF v3 loaded into RAM OK!",
     "sim": b"Model verified. Starting GPU",
+    "m2": b"M2 ok: compute and copy channels, semaphores seen, hello kernel 256/256, copy 256/256.",
 }
 # Wait beyond the diagnostic so the test never depends on its final serial
 # write racing the subsequent file flush. Stop before returning to the menu.
 AFTER = {
     "2": b"Holding for capture:",
     "sim": b"REPLAY START:",
+    "m2": b"M5: PERF_BOOST_2X",
     "3": b"Press any key to return to firmware",
 }
 
@@ -43,6 +45,15 @@ def check_log(key, before, after):
         raise SystemExit(f"Key {key} did not append exactly one menu marker and diagnostic")
     if key == "2" and b"Exit X0." not in added.split(CHECKS[key], 1)[1]:
         raise SystemExit("Missing no-GPU exit record on the USB image")
+    if key == "m2":
+        # Follow the failing hardware transcript through RPC 0036 and
+        # require the next allocation and the actual M2 test results.
+        for line in (CHECKS["sim"], b"golden channel accepted, shape 4",
+                     b"event 0036 len 00000020 result 00000000",
+                     b"alloc class A06C handle C100000A", CHECKS["m2"]):
+            if line not in added:
+                raise SystemExit(f"Missing PRO startup record {line!r}")
+            added = added.split(line, 1)[1]
     if key == "sim":
         # Stop at the start of replay. These lines must have been captured
         # while the firmware console was suppressed, before replay began.
@@ -63,14 +74,16 @@ def boot(private, key, code, variables, seconds, missing=False):
                 "-monitor", "none", "-net", "none", "-no-reboot",
                 "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={code}",
                 "-drive", f"if=pflash,unit=1,format=raw,file={vars_copy}"]
-        if key == "sim":
-            # Run last. Simulate a GSP initialization error after the real
-            # model read/hash. The hardware image never gets fault flags.
+        simulated = key in ("sim", "m2")
+        if simulated:
+            # Only replace the child on the disposable copy. Exercise both
+            # an early GSP fault and startup through the M2 self-test.
+            faults = ["-DBMB_FAULT=17", "-DDUMP_MAX_PAGES=3"] if key == "sim" else []
             child = Path(tmp) / "PRO5000.EFI"
             subprocess.run(["nasm", "-Werror", "-f", "bin", "-Ibuild/bmb-fw-610/",
                             "-Ibuild/x570e/", "-I../kernels/sm86/dense/", "-DBMB_STEP=9",
                             "-DBMB_FW=610", "-DBMB_ENGINE", "-DBM_M5", "-DX570E", "-DBMB_SIM",
-                            "-DBMB_FAULT=17", "-DDUMP_MAX_PAGES=3",
+                            *faults,
                             "drivers/nvidia_gb20x/bmb.asm", "-o", child], check=True)
             subprocess.run(["mcopy", "-o", "-i", fat, child, "::/EFI/BOOT/"], check=True)
             args.extend(["-device", "edu"])
@@ -93,10 +106,10 @@ def boot(private, key, code, variables, seconds, missing=False):
                         break
                     log += data
                     if not sent and MENU in log:
-                        proc.stdin.write(b"2" if key == "sim" else key.encode("ascii"))
+                        proc.stdin.write(b"2" if simulated else key.encode("ascii"))
                         proc.stdin.flush()
                         sent = True
-                    if key == "sim" and not local and b"Local chat (offline)" in log:
+                    if simulated and not local and b"Local chat (offline)" in log:
                         proc.stdin.write(b"l")
                         proc.stdin.flush()
                         local = True
@@ -128,7 +141,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("image", type=Path, nargs="?", default=Path("build/x570e/llm-asm-x570e.img"))
     ap.add_argument("--keys", default="321", help="entries to boot in order, e.g. 22 checks appending across boots")
-    ap.add_argument("--simulate-pro", action="store_true", help="verify local GGUF and capture a simulated GSP error")
+    ap.add_argument("--simulate-pro", action="store_true", help="test local GGUF, an early GSP error and M2 startup")
     ap.add_argument("--missing-log", action="store_true", help="also boot option 2 with the log file removed")
     ap.add_argument("--timeout", type=int, default=240)
     opts = ap.parse_args()
@@ -149,3 +162,4 @@ if __name__ == "__main__":
             subprocess.run(["mren", "-i", fat, "::/SAVED.LOG", LOGFILE], check=True)
         if opts.simulate_pro:
             boot(private, "sim", code, variables, opts.timeout)
+            boot(private, "m2", code, variables, opts.timeout)
