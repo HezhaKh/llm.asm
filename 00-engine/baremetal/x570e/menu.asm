@@ -47,6 +47,7 @@ entry:
     cld
     mov r12,rcx
     mov rbx,[rdx+96]
+    mov [image_handle],rcx
     mov r14,[rdx+48]
     mov r15,[rdx+64]
     lea rax,[entry]
@@ -118,6 +119,15 @@ entry:
     show newline
 
     watchdog 300                        ; normal UEFI boot handoff
+    cmp word [key+2],'2'
+    jne .load
+    call trace_open
+    lea rdi,[trace_start]
+    call trace_puts
+    cmp byte [trace_active],0
+    jne .load
+    show no_trace
+.load:
     xor ecx,ecx                         ; BootPolicy = FALSE
     mov rdx,r12
     lea r8,[path]
@@ -129,6 +139,12 @@ entry:
     call [rbx+BS_LOAD_IMAGE]
     test rax,rax
     js .load_error
+    cmp word [key+2],'2'
+    jne .start
+    lea rdi,[trace_loaded]
+    call trace_puts
+    call trace_close                    ; no stale file cursor across StartImage
+.start:
     mov rcx,[child]
     xor edx,edx
     xor r8d,r8d
@@ -137,6 +153,7 @@ entry:
     jns .menu
     mov rsi,rax
     show start_failed
+    lea rdi,[start_failed]
     jmp .report
 .load_error:
     mov rsi,rax
@@ -150,10 +167,13 @@ entry:
     call [rbx+BS_UNLOAD_IMAGE]
 .denied:
     show denied
+    lea rdi,[denied]
     jmp .report
 .missing:
     show load_failed
+    lea rdi,[load_failed]
 .report:
+    mov [error_label],rdi
     lea rdi,[digits+32]
     lea rdx,[hex]
     mov ecx,16
@@ -166,6 +186,20 @@ entry:
     shr rsi,4
     loop .digit
     show digits
+    cmp word [key+2],'2'
+    jne .again
+    cmp qword [trace_file],0
+    jne .record
+    call trace_open
+.record:
+    mov rdi,[error_label]
+    call trace_puts16
+    lea rdi,[digits]
+    call trace_puts16
+    lea rdi,[newline]
+    call trace_puts16
+    call trace_close
+.again:
     show again
     call read_key
     jns .menu
@@ -209,6 +243,26 @@ read_key:
     test rax,rax
     ret
 
+; Adapt the shared diagnostic routines' argument order to Microsoft x64.
+%macro boot_call 1
+    mov rax,[rbx+%1]
+    call efi_call
+%endmacro
+efi_call:
+    push rbp
+    mov rbp,rsp
+    and rsp,-16
+    sub rsp,48
+    mov [rsp+32],r8
+    mov r9,rcx
+    mov r8,rdx
+    mov rdx,rsi
+    mov rcx,rdi
+    call rax
+    leave
+    ret
+%include "x570e/trace.inc"
+
 align 4096, db 0
 reloc_page:
     dd data_page-image,12
@@ -216,6 +270,14 @@ reloc_page:
 align 4096, db 0
 data_page:
     dq PREFERRED_BASE+entry-image
+TRACE_DATA
+trace_start: db 10,'[2] Starting PRO5000.EFI',10,0
+trace_loaded: db 'LoadImage OK. Calling StartImage.',10,0
+no_trace: dw __utf16__('  USB logging unavailable. Continuing on screen.'),13,10,0
+sfs_guid:
+    dd 0x964e5b22
+    dw 0x6459,0x11d2
+    db 0x8e,0x39,0,0xa0,0xc9,0x69,0x72,0x3b
 loaded_image_guid:
     dd 0x5b1b31a1
     dw 0x9562,0x11d2
@@ -260,6 +322,12 @@ digits:       times 17 dw 0
 align 512, db 0
 data_end:
 absolute data_end
+TRACE_BSS
+alignb 8
+image_handle: resq 1
+loaded_image: resq 1
+sfs: resq 1
+error_label: resq 1
 interface: resq 1
 child: resq 1
 index: resq 1

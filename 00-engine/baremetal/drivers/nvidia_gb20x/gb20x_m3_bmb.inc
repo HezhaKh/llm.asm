@@ -474,11 +474,12 @@ M3_DATA
 %ifdef BM_M5
 %ifdef X570E_LOCAL_MODEL
 X570E_USB_DATA
+m3b_k_fetch_fail: db 'M5 stopped before GPU startup.',13,10,0
 %else
 m3b_k_fetch: db 'M5: model over the LAN into RAM (address and token below)',13,10,0
 m3b_k_fetched: db 'M5: model in RAM; the engine runs after M2, HTTP on the address above',13,10,0
-%endif
 m3b_k_fetch_fail: db 'M5: no model, stopping before any GPU step',13,10,0
+%endif
 m3b_k_eh_fail: db 'M5: eh_init failed, why ',0
 m3b_k_skip: db 'M5: skipped (M2 did not pass or no model)',13,10,0
 m3b_k_nl: db 13,10,0

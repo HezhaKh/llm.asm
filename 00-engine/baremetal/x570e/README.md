@@ -20,6 +20,16 @@ One USB drive boots either GPU on a Ryzen 7 3700X with 32 GB DDR4. The included 
 
 The PRO console accepts up to 512 printable ASCII characters per prompt and returns up to 256 tokens or 4096 displayed bytes. Non-ASCII output is replaced with `?`. Each prompt starts fresh. **Esc** or 30 minutes idle ends local chat. Network serving ends after 30 minutes or on **Q** or **Esc**. The Blackwell loader unloads GSP, shows diagnostic pages and cold-resets the system. Follow the prompts to advance pages. If left unattended the exit sequence can take several minutes.
 
+### Option 2 diagnostics
+
+Press **2** and, if the local chat prompt appears, press **Enter** or **L** within 60 seconds. Leave the USB connected until the machine shuts down or returns to the menu. If the machine stops responding, wait for any USB activity to finish and power it off before removing the drive.
+
+Each press of **2** appends a new section to `PRO5000.LOG` at the root of the boot volume. The menu records the launch before loading the child and includes the EFI status if launch fails. The PRO loader records detected NVIDIA PCI IDs, startup checks, the mode selection, model verification, GPU firmware messages and shutdown diagnostics. It also records messages while the screen is silent. Open the file on another computer and start at the last `[2] Starting PRO5000.EFI`. No Ethernet connection is needed.
+
+Options **1** and **3** leave this file alone. Local prompts, generated replies and the network bearer token are excluded. The log can include device addresses, firmware versions and local network addresses. Review it before sharing publicly.
+
+The logger appends only to the existing file on the boot volume. It flushes completed lines and full 4 KiB buffers and stops at 64 MiB or on an I/O failure. A hard reset, stalled firmware or a disconnected USB can lose the last messages. If logging is unavailable the engine can still run. Removing the log file disables logging. Create an empty `PRO5000.LOG` at the same location to enable it again.
+
 ### Firmware checks
 
 - The [NVIDIA PCI table](https://download.nvidia.com/XFree86/Linux-x86_64/580.126.09/README/supportedchips.html) lists the 48 GB and 72 GB PRO 5000 under the same PCI device. The profile skips subdevice `227a` and checks GB202 identity, framebuffer size and BAR1 coverage before proceeding.
@@ -71,9 +81,9 @@ python3 x570e/build.py --nvidia /path/to/open-gpu-kernel-modules-610.43.02 \
 
 ```bash
 sudo apt-get install qemu-system-x86 ovmf dosfstools xorriso
-python3 tests/test_x570e_boot.py --simulate-pro
+python3 tests/test_x570e_boot.py --keys 3221 --missing-log --simulate-pro
 python3 tests/bmb_sim_suite.py --fw 610 --synth --jobs 2 \
   --only s9-x570e x570e-vram x570e-bar s9
 ```
 
-The first test boots each menu item under QEMU's Zen 2 CPU model, checks the 3080 model load and verifies the no-PRO exit. It also substitutes a simulated device in a temporary image copy to test the real PRO model read and hash. The second test checks simulated GPU startup, compute, copy, teardown and rejection of unsupported VRAM or BAR size. Neither test proves that a physical GPU can run inference.
+The first test boots each menu item under QEMU's Zen 2 CPU model on a disposable writable image. It checks that only option 2 appends diagnostics, earlier attempts survive reboot, and the loader can run without a log file. A simulated device tests the real PRO model read and hash, then injects a GSP failure with the console suppressed. The test checks the saved log before the RAM log replays. The second test checks simulated GPU startup, compute, copy, teardown and rejection of unsupported VRAM or BAR size. Neither test proves that a physical GPU can run inference.

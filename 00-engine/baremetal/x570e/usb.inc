@@ -6,10 +6,10 @@ x570e_mode:
     push rbx
     mov ebx,6000
     cmp qword [con_in],0
-    je .cancel
+    je .input_error
 .wait:
     dec ebx
-    jz .cancel
+    jz .timeout
     mov edi,10000
     boot_call BS_STALL
     mov rdi,[con_in]
@@ -20,26 +20,38 @@ x570e_mode:
     jz .read
     cmp eax,6                           ; EFI_NOT_READY
     je .wait
-    jmp .cancel
+    jmp .input_error
 .read:
     cmp word [key],SCAN_ESC
     je .cancel
     movzx edx,word [key+2]
     cmp edx,27
     je .cancel
-    mov eax,1
     cmp edx,13
-    je .out
+    je .local
     or edx,32
     cmp edx,'l'
-    je .out
-    mov eax,2
+    je .local
     cmp edx,'n'
     jne .wait
+    say x570e_k_lan
+    mov eax,2
+    jmp .out
+.local:
+    say x570e_k_local
+    mov eax,1
 .out:
     pop rbx
     ret
+.timeout:
+    say x570e_k_timeout
+    jmp .stop
+.input_error:
+    say x570e_k_input
+    jmp .stop
 .cancel:
+    say x570e_k_cancel
+.stop:
     xor eax,eax
     jmp .out
 
@@ -102,6 +114,11 @@ m3b_k_fetch: db 10,'RTX PRO 5000 Blackwell 48 GB / Qwen3.5 from USB',10
     db '  N           Wired LAN API (trusted network only)',10
     db '  Esc         Cancel before GPU startup (timeout 60 s)',10,0
 m3b_k_fetched: db 'Model verified. Starting GPU and engine self-test.',10,0
+x570e_k_local: db 'Selected offline chat.',10,0
+x570e_k_lan: db 'Selected wired LAN. Starting network.',10,0
+x570e_k_timeout: db 'Mode selection timed out after 60 seconds.',10,0
+x570e_k_input: db 'UEFI keyboard input unavailable.',10,0
+x570e_k_cancel: db 'Mode selection cancelled with Esc.',10,0
 x570e_k_read: db 'Reading model from boot volume, ',0
 align 2, db 0
 %ifdef X570E_PRO_PARTS

@@ -9,8 +9,12 @@ disassembles .text with two disassemblers and checks:
   - every efi_call site, by object and slot, against the per-object allow-list
     (PciIo Mem.Write only inside gpu_wr32 and only from S4; no Pci.Write, Io.*,
     CopyMem, SetBarAttributes; Attributes only in bm_save (Get), bm_enable
-    (Enable BUS_MASTER), bm_restore (Disable BUS_MASTER); File.Open read-only; no
-    ExitBootServices; RuntimeServices only ResetSystem, only from S4);
+    (Enable BUS_MASTER), bm_restore (Disable BUS_MASTER); firmware and model
+    files opened read-only; no ExitBootServices; RuntimeServices only ResetSystem,
+    only from S4);
+  - --x570e with --engine only: the separate diagnostic handle opens the
+    existing PRO5000.LOG at the boot volume root, seeks to EOF and writes
+    from the trace buffer. No other writable file handle is allowed.
   - every gpu_wr32 call site with its offset and value against this step's
     allow-list, and the allow-list table bytes against the step inventory and
     the design 2.2 deny ranges;
@@ -227,10 +231,13 @@ else:
     check(not ijmp, f"no indirect jumps {ijmp}")
 
 # efi_call slot map.
-def efi_sites(reach, addr, func_of):
+def efi_sites(reach, addr, func_of, trace=False):
     glob = {addr[k]: n for k, n in [("bs", "BootServices"), ("pci_io", "PciIo"), ("con_out", "ConOut"),
                                     ("con_in", "ConIn"), ("text_ex", "TextInputEx"), ("sfs", "SFS"),
                                     ("root_dir", "File"), ("file", "File"), ("sys_table", "SystemTable")]}
+    if trace:
+        glob[addr["trace_root"]] = "LogRoot"
+        glob[addr["trace_file"]] = "LogFile"
     regsrc, sites = {}, []
     for i, (a, t) in enumerate(reach):
         m = re.match(r"mov (rdi|rax), qword ptr \[rip \+ 0x[0-9a-f]+\] # 0x([0-9a-f]+)", t)
@@ -252,7 +259,8 @@ def efi_sites(reach, addr, func_of):
     return sites
 
 
-sites = efi_sites(reach, addr, func_of)
+trace = x570e and bool(engine)
+sites = efi_sites(reach, addr, func_of, trace=trace)
 print("efi_call sites by object+slot (count):")
 for k, v in sorted(Counter(s[2] for s in sites).items()):
     print(f"  {v:3d} {k}")
@@ -264,6 +272,9 @@ allowed = {
     "ConOut": {8, 48, 56}, "ConIn": {8}, "TextInputEx": {24}, "SFS": {8}, "File": {8, 16, 32, 64},
     "RuntimeServices": {104} if step >= 4 else set(),
 }
+if trace:
+    allowed["LogRoot"] = {8, 16}                  # Open, Close
+    allowed["LogFile"] = {16, 40, 48, 56, 80}    # Close, Write, GetPosition, SetPosition, Flush
 if engine:
     pages = sorted({(f, t) for _, f, t, _ in sites if t in ("BootServices+40", "BootServices+48")})
     check(pages and {f for f, _ in pages} <= {"load_one", "m3_blob_load", "m3_env_pages", "m3_env_free"},
@@ -288,6 +299,41 @@ bmr = [w for a, f, t, w in sites if f == "bm_restore"]
 check(all(any("mov edx, 0x400" == x for x in w) for w in bmr), "bm_restore disables EFI_PCI_IO_ATTRIBUTE_BUS_MASTER (0x400) only")
 opens = [w for a, f, t, w in sites if t == "File+8"]
 check(opens and all(any(x == "mov ecx, 0x1" for x in w) for w in opens), f"File.Open read-only ({len(opens)} sites)")
+if trace:
+    # Check exact sites and adjacent argument setup, including the file handle
+    # returned by Open. Plain S9 and other engines have no log protocol slots.
+    log_sites = [(f, t, w) for _, f, t, w in sites if t.startswith(("LogRoot+", "LogFile+"))]
+    expected = [("trace_open", "LogRoot+8"), ("trace_open", "LogRoot+16"),
+                ("trace_open", "LogFile+56"), ("trace_open", "LogFile+48"),
+                ("trace_flush", "LogFile+40"), ("trace_flush", "LogFile+80"),
+                ("trace_close", "LogFile+16")]
+    actual = [(f, t) for f, t, _ in log_sites]
+    check(Counter(actual) == Counter(expected), f"X570-E: dedicated diagnostic file operations {actual}")
+    windows = {t: w for _, t, w in log_sites}
+
+    def log_arg(insn, op, sym):
+        return insn.startswith(op + " [rip ") and ptr(insn) == addr[sym]
+
+    path = "\\PRO5000.LOG\0".encode("utf-16le")
+    offset = addr["trace_path"] - BASE
+    w = windows.get("LogRoot+8", [])
+    check(img[offset:offset + len(path)] == path and len(w) >= 6
+          and log_arg(w[-6], "mov rdi, qword ptr", "trace_root")
+          and log_arg(w[-5], "lea rsi,", "trace_file")
+          and log_arg(w[-4], "lea rdx,", "trace_path")
+          and w[-3:] == ["mov ecx, 0x3", "xor r8d, r8d", "mov rax, qword ptr [rdi + 0x8]"],
+          "X570-E: only the existing PRO5000.LOG is opened read/write without CREATE")
+    w = windows.get("LogFile+56", [])
+    check(len(w) >= 3 and log_arg(w[-3], "mov rdi, qword ptr", "trace_file")
+          and w[-2] in ("mov rsi, 0xffffffffffffffff", "mov rsi, -0x1", "mov rsi, -1")
+          and w[-1] == "mov rax, qword ptr [rdi + 0x38]",
+          "X570-E: the only diagnostic seek is to EOF")
+    w = windows.get("LogFile+40", [])
+    check(len(w) >= 4 and log_arg(w[-4], "mov rdi, qword ptr", "trace_file")
+          and log_arg(w[-3], "lea rsi,", "trace_bytes")
+          and log_arg(w[-2], "lea rdx,", "trace_buf")
+          and w[-1] == "mov rax, qword ptr [rdi + 0x28]",
+          "X570-E: only trace_flush writes trace_buf with the trace_bytes count")
 rt = [(hex(a), f) for a, f, t, _ in sites if t.startswith("RuntimeServices")]
 check(len(rt) == (1 if step >= 4 else 0) and all(f == "x1" for _, f in rt), f"RuntimeServices sites {rt} (ResetSystem in x1, S4+)")
 stores_rt = [(hex(a), t) for a, t in reach if "ptr [rdx + 0x58]" in t or "ptr [rcx + 0x58]" in t]

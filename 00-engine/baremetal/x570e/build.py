@@ -97,6 +97,10 @@ def package(temp, small, pro, gsp, model_bytes):
     run("mmd", "-i", fat, "::/EFI", "::/EFI/BOOT", "::/BMB")
     apps = ["BOOTX64.EFI", "RTX3080.EFI", "PRO5000.EFI", "PROBE.EFI"]
     run("mcopy", "-i", fat, *(OUT / name for name in apps), "::/EFI/BOOT/")
+    # Option 2 appends only to a log already present on this boot volume.
+    log = OUT / "PRO5000.LOG"
+    log.write_bytes(b"llm.asm X570-E / RTX PRO 5000 UEFI diagnostics\r\n")
+    run("mcopy", "-i", fat, log, "::/PRO5000.LOG")
     run("mcopy", "-i", fat, *sorted((temp / "BMB").iterdir()), "::/BMB/")
     run("mcopy", "-i", fat, gsp, "::/GSP.DAT")
     run("mcopy", "-i", fat, small, "::/QWEN.GGU")

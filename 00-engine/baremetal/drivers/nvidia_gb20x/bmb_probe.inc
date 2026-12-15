@@ -160,6 +160,9 @@ probe_tick:
 ; rdi like puts. Past PROBE_BUF-1 bytes (log image: lg_limit), text is
 ; counted in pb_drop.
 probe_append:
+%ifdef X570E_TRACE
+    call trace_puts                     ; persist quiet output before RAM truncation
+%endif
     push rsi
     push rdi
     mov ecx,[pb_len]

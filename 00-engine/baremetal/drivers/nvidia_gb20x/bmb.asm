@@ -194,6 +194,9 @@
 ; 0x1183a4 is usable MiB, not nominal capacity (see evidence/nvprobe.txt).
 ; Allow for ECC and firmware reservations only after the exact PCI match.
 %define PRO5000_FB_MIN (44 << 30)
+%ifdef BMB_ENGINE
+%define X570E_TRACE
+%endif
 %endif
 %define NV_PMC_BOOT_0 0x000000
 %define NV_PMC_BOOT_42 0x000a00
@@ -374,6 +377,9 @@ entry:
     mov [con_out],rax
     mov rax,[rdx+ST_BOOT_SERVICES]
     mov [bs],rax
+%ifdef X570E_TRACE
+    call trace_open
+%endif
     mov rdi,[con_out]
     mov rax,[rdi+CON_OUT_CLEAR_SCREEN]
     call efi_call
@@ -381,6 +387,15 @@ entry:
     call status
     say k_nl
     say k_banner
+%ifdef X570E_TRACE
+    cmp byte [trace_active],0
+    je .no_log
+    say k_trace_on
+    jmp .trace_ready
+.no_log:
+    say k_trace_off
+.trace_ready:
+%endif
     lea rax,[entry]
     cmp [data_page],rax
     je .relocated
@@ -814,6 +829,26 @@ find_gpu:
     jne .next
 %else
 %ifdef X570E
+%ifdef X570E_TRACE
+    ; Include every NVIDIA display's PCI IDs even when none match the
+    ; supported board. These are configuration reads, never BAR accesses.
+    cmp ax,NV_VENDOR
+    jne .next
+    mov edx,8
+    call cfg_read32
+    shr eax,24
+    cmp eax,3
+    jne .next
+    show k_seen_gpu,[cfg_id],8
+    mov edx,0x2c
+    call cfg_read32
+    show k_sub,eax,8
+    mov edx,4
+    call cfg_read32
+    show k_seen_cmd,eax,4
+    say k_nl
+    mov eax,[cfg_id]
+%endif
     ; Ignore the 3080 before *any* BAR access, in either PCI order.
     cmp eax,PRO5000_ID
     jne .next
@@ -835,14 +870,28 @@ find_gpu:
     ; Skip non-GB202 NVIDIA display cards (e.g. Ampere/Ada enumerating earlier) so we keep scanning.
     mov edx,4
     call cfg_read32
+%ifdef X570E
+    cmp eax,-1
+    je .no_command
+    test eax,2
+    jz .no_decode
+%else
     test eax,2                          ; memory decode enabled
     jz .next
+%endif
     mov edi,NV_PMC_BOOT_42
     call gpu_rd32
+%ifdef X570E
+    mov [boot42],eax
+%endif
     shr eax,24
     and eax,0x3f
     cmp eax,GB20X_ARCH
+%ifdef X570E
+    jne .no_boot42
+%else
     jne .next
+%endif
 %endif
     mov edx,8
     call cfg_read32
@@ -882,6 +931,20 @@ find_gpu:
     mov eax,1
     pop rbx
     ret
+%ifdef X570E
+%ifndef BMB_SIM
+.no_command:
+    say k_no_command
+    jmp .next
+.no_decode:
+    show k_no_decode,eax,4
+    say k_nl
+    jmp .next
+.no_boot42:
+    show k_no_boot42,[boot42],8
+    say k_nl
+%endif
+%endif
 .next:
     inc rbx
     jmp .handle
@@ -3051,6 +3114,9 @@ x0:
     xor ecx,ecx
     boot_call BS_SET_WATCHDOG_TIMER
     say k_return
+%ifdef X570E_TRACE
+    call trace_close
+%endif
     xor eax,eax
     add rsp,8+8                         ; entry frame + run's return address
     pop r15
@@ -3096,6 +3162,9 @@ x1:
     say k_reset
 %ifdef BMB_QUIET
 .reset:
+%endif
+%ifdef X570E_TRACE
+    call trace_close
 %endif
     mov rax,[sys_table]
     mov rax,[rax+ST_RUNTIME_SERVICES]
@@ -3395,6 +3464,9 @@ puts:
     jne probe_append                    ; silent: into the host buffer
 %endif
 %endif
+%ifdef X570E_TRACE
+    call trace_puts                     ; chat goes straight to .con
+%endif
 .con:
     push rbx
     push rsi
@@ -3446,6 +3518,9 @@ puts16:
 %ifdef BMB_QUIET
     cmp byte [quiet],0
     jne .quiet
+%endif
+%ifdef X570E_TRACE
+    call trace_puts16
 %endif
     push rsi
     push rdi
@@ -3604,6 +3679,9 @@ print_flush:
 %include "drivers/nvidia_ga10x/radix3.asm"
 %ifdef BMB_ENGINE
 %include "drivers/nvidia_gb20x/gb20x_m3_bmb.inc"   ; M3: net, loader, engine HAL, blob loader
+%endif
+%ifdef X570E_TRACE
+%include "x570e/trace.inc"
 %endif
 
 ; Allowed BAR0 writes for this step (section 2.1). In .text, so read-only
@@ -3771,12 +3849,23 @@ k_st_fail: db ' F',0
 k_st_wr: db ' W',0
 k_st_deny: db ' D',0
 k_st_pad: db '          ',0
+%ifdef X570E_TRACE
+TRACE_DATA
+k_trace_on: db 'Option 2 diagnostics to USB /PRO5000.LOG',10,0
+k_trace_off: db 'USB logging unavailable. Continuing on screen.',10,0
+k_seen_gpu: db 'NVIDIA display PCI ',0
+k_seen_cmd: db ' command ',0
+%endif
 k_b0: db 'B0 preflight (reads only)',10,0
 k_gpu: db 'GPU ',0
 k_rev: db ' rev ',0
 k_sub: db ' sub ',0
 %ifdef X570E
-k_no_gpu: db 'X570-E: no accessible RTX PRO 5000 Blackwell 48 GB (10de:2bb3, subdevice 204d).',10,0
+k_no_gpu: db 'X570-E: no accessible RTX PRO 5000 Blackwell 48 GB (10de:2bb3, subdevice 204d).',10
+    db 'Use option 3 to check the PCI IDs, command and BAR sizes.',10,0
+k_no_command: db 'PRO 5000 detected. UEFI could not read its PCI command.',10,0
+k_no_decode: db 'PRO 5000 detected. PCI memory decoding is off. Command ',0
+k_no_boot42: db 'PRO 5000 detected. BAR0 did not return a GB20x ID. BOOT_42 ',0
 %if BMB_STEP >= 9
 k_e_bar1: db 'X0: BAR1 below 512 MiB. Check Above 4G Decoding and Re-Size BAR.',10,0
 %endif
@@ -4143,6 +4232,9 @@ BMB_M2_BSS
 %endmacro
 %ifdef BMB_ENGINE
 M3B_BSS
+%endif
+%ifdef X570E_TRACE
+TRACE_BSS
 %endif
 reserve_align 4096
 virtual_end:

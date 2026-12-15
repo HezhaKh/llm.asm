@@ -48,6 +48,9 @@ x570e_chat:
     cmp qword [con_in],0
     je .fail
     lea rdi,[chat_banner]
+%ifdef X570E_TRACE
+    call trace_puts                     ; mark readiness, leave user text private
+%endif
     call chat_puts
     mov dword [eh_wd_code],M3_WD_SERVE
 .prompt:
