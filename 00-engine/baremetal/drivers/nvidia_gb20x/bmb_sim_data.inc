@@ -155,23 +155,32 @@ k_sim_m2_mthd: db 'SIM: method not modelled.',10,0
 k_sim_m2_qmd: db 'SIM: QMD refused (v05 version, SASS, type, cbuf0 or size).',10,0
 sim_m2_shifts: db 56,47,38,29
 %endif
-; GspStaticConfigInfo (1600 B, offsets from oracle-m.json): one 32 GiB FB
-; region less a reserved tail, the 5090 name, internal handles.
+; GspStaticConfigInfo (1600 B, offsets from oracle-m.json). Reserve the
+; last GiB as protected, keeping the same boundaries for generic builds.
+%ifdef X570E
+%define SIM_FB_BYTES PRO5000_FB
+%else
+%define SIM_FB_BYTES 0x800000000
+%endif
 align 8, db 0
 sim_static:
     times STATIC_REGION_COUNT db 0
     dd 2,0                              ; numFBRegions
-    dq 0x0,0x7bfffffff,0x0              ; region 0: base, limit, reserved
+    dq 0x0,SIM_FB_BYTES-0x40000001,0x0  ; region 0: base, limit, reserved
     dd 0                                ; performance
     db 1,1,0                            ; supportCompressed, supportISO, bProtected
     times 56-31 db 0
-    dq 0x7c0000000,0x7ffffffff,0x0      ; region 1: protected (WPR)
+    dq SIM_FB_BYTES-0x40000000,SIM_FB_BYTES-1,0x0 ; region 1: protected (WPR)
     dd 0
     db 0,0,1
     times 56-31 db 0
     times STATIC_FB_LENGTH-($-sim_static) db 0
-    dq 0x800000000                      ; fb_length 32 GiB
+    dq SIM_FB_BYTES
+%ifdef X570E
+    db 'NVIDIA RTX PRO 5000 Blackwell'
+%else
     db 'NVIDIA GeForce RTX 5090'
+%endif
     times STATIC_FB_LENGTH+8+64-($-sim_static) db 0
     times STATIC_CLIENT-($-sim_static) db 0
     dd 0xc1d00001,0xc1d00002,0xc1d00003 ; hInternalClient, Device, Subdevice

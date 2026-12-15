@@ -9,6 +9,8 @@ one transcript line per case. Transcripts: build/qemu/<case>.log.
   s2 ... s7             SIM images (edu device), each step's normal end
   iommu-s3              SIM S3 behind intel-iommu (VT-d)
   fault-N               SIM S7 with BMB_FAULT=N: the matching exit path
+  s9-x570e              SIM GB202 with 48 GiB VRAM and a 64 GiB BAR1
+  x570e-vram, x570e-bar reject wrong capacity or a 256 MiB aperture before B1
   s7, fault-8..11/16-18 SIM plain S7 = RAM log (BMB_LOG, BMB_LOG_BASE_S=0, so
                         the codes are the probe7 ones): no console output from
                         the B8 LOG marker to the replay; every way out of B8
@@ -116,6 +118,10 @@ cases = [
     ("s4", 4, "-sim", SIM, "bmb.iso", ["--edu"], "X1", "S4 done"),
     ("s6", 6, "-sim", SIM, "bmb.iso", ["--edu"], "X1", "S6 done"),
     ("iommu-s3", 3, "-sim", SIM, "bmb.iso", ["--edu", "--iommu"], "X0", "PCI command after restore 0003"),
+    ("x570e-vram", 9, "-sim-f37", f"{SIM7} -DX570E -DBMB_FAULT=37", "bmb.iso", ["--edu"],
+     "X0", "unexpected usable VRAM"),
+    ("x570e-bar", 9, "-sim-f38", f"{SIM7} -DX570E -DBMB_FAULT=38", "bmb.iso", ["--edu"],
+     "X0", "BAR1 below 512 MiB"),
 ]
 faults = {
     1: ("X0", "FSP boot not complete after 5 s"), 2: ("X0", "WPR2 already up"),
@@ -160,6 +166,8 @@ DUMP17_CAP = DUMP_HEAD + ["Log dump: 3 pages (KRNL 1 RM 1 INIT 1), hold 2 s each
      "0078 1AEA1E0 1AEA1E0 | 0204000000003F68 C0C4F76B1680", "00C4 1AEA310 1AEA310 | 0204000000003F68 C0C4F76B24C0"]
 # Extra transcript checks per case: (lines that must appear, lines that must not).
 extra = {
+    "x570e-vram": (["VRAM MiB 73728"], ["B1 load", "B3 bus master", "B4 COT"]),
+    "x570e-bar": (["len 0000000010000000"], ["B1 load", "B3 bus master", "B4 COT"]),
     "s4": (FLUSH_OK, ["SIM: flush page not programmed"]),
     "s6": (FLUSH_OK + ["B0 ok", "B6 ok", "FSP scratch group 2: 00000000 00000000 00000000 00000000","event 101C len 00000021 result 00000000 lockdown 01",
             "event 101C len 00000021 result 00000000 lockdown 00",
@@ -322,6 +330,16 @@ ST_FL_ZERO = "%s:" + " 00000000" * 7
 GR_GOLD = ["GR state after the golden object (reads only):"] + GR_ZERO + ["GR state 200 ms later:"]
 GR_DUMP = ["GR state in this dump (reads only):"] + GR_ZERO
 log_cases += [
+    ("s9-x570e", "-DX570E", "unload ok, GSP halted, bus master off", 100,
+     ["FB length 0000000C00000000", "name NVIDIA RTX PRO 5000 Blackwell (static info: same)",
+      "FB region 0 base 0000000000000000 limit 0000000BBFFFFFFF reserved 0000000000000000 prot 0",
+      "FB region 1 base 0000000BC0000000 limit 0000000BFFFFFFFF reserved 0000000000000000 prot 1",
+      "arch 01B0 impl 02 rev A1", FB_SLAB, VRAM_OK, WALK_OK, "token compute 40010021 copy 40010022",
+      "M2 ok: compute and copy channels, semaphores seen, hello kernel 256/256, copy 256/256."]
+     + M2_END + ["arena freed."],
+     M2_FINAL + [gold(3), "M2 PASS (channels, semaphores, SM120 hello 256/256, copy 256/256)."] + B10_OK + B12
+     + [S9_EXIT] + X2,
+     M1_NEVER + M2_SIM_BAD + ["M2 FAIL", "M1 FAIL", "NOT physical", "GPC0..10", "GPC6..10"]),
     ("s9", "", "unload ok, GSP halted, bus master off", 100,
      M1_PASS9[:-2] + M2_RM + GR_GOLD + ["copy SET_OBJECT + semaphore", "launch hello kernel (QMD v05, 256 threads)",
                              "out[0] 00001000 out[255] 000012FD 256/256 ok", "copy engine out -> out2 + semaphore",

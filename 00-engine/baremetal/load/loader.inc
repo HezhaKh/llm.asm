@@ -60,6 +60,9 @@ load_one:
     xor eax,eax
     mov ecx,BM_MODEL_SIZE/8
     rep stosq
+%ifdef X570E_LOCAL_MODEL
+    say x570e_k_read
+%else
     ; header line: [i/N] GET http://ip:port/name, size
     call nl
     mov al,'['
@@ -86,6 +89,7 @@ load_one:
     lea rdi,[rbx+LM_NAME]
     call puts
     say k_comma
+%endif
     mov rax,[rbx+LM_BYTES]
     call print_dec
     say k_bytes_nl
@@ -129,6 +133,13 @@ load_one:
     call watchdog
     call net_now_ms
     mov r12,rax                         ; t0
+%ifdef X570E_LOCAL_MODEL
+    mov rdi,[rbp+BM_BASE]
+    mov rsi,[rbp+BM_SIZE]
+    call x570e_transfer
+    test eax,eax
+    jz .fail
+%else
     lea rdi,[rbx+LM_NAME]
     mov rsi,[rbp+BM_BASE]
     mov rdx,[rbx+LM_BYTES]
@@ -141,16 +152,22 @@ load_one:
     call transfer_loop
     test eax,eax
     jnz .http_fail
+%endif
     call net_now_ms
     mov r13,rax
     sub r13,r12                         ; transfer ms
     or dword [rbp+BM_FLAGS],BM_F_RECEIVED
     say k_got
+%ifdef X570E_LOCAL_MODEL
+    mov rax,[rbp+BM_SIZE]
+%else
     mov rax,[hg_off]
+%endif
     call print_dec
     say k_bytes_in
     mov rax,r13
     call print_ms
+%ifndef X570E_LOCAL_MODEL
     say k_eq
     mov rax,[hg_off]
     mov rcx,r13
@@ -160,6 +177,7 @@ load_one:
     call print_dec
     mov al,')'
     call emit
+%endif
     call nl
     mov [rbp+BM_XFER_MS],r13d
     ; sha256

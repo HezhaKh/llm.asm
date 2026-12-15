@@ -776,6 +776,13 @@ net_stack_init:
 
     ; Calibrate pure-RDTSC ms clock (zero VMEXITs in polling loops!)
     call net_calibrate_tsc
+%ifdef X570E_USB
+    ; The 3080 local chat entry needs the clock but no Ethernet service.
+    xor eax,eax
+    pop r12
+    pop rbx
+    ret
+%endif
     call net_init
     test eax,eax
     jnz .nic_ok

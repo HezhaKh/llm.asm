@@ -32,6 +32,7 @@
 ;  29 S9: channels take sysmem instance blocks too (golden and user shape 1)
 ;  30 S9: every golden channel shape refused 0x1F (M2 step 5 after four tries)
 ;  31 S9: the W13 BAR1 block write is ignored (BAR1 stays virtual: no live console)
+;  37/38 X570E: wrong usable VRAM / BAR1 too small, stop before B1
 ; S9 channel allocs follow the S9 HW RESULT (22:51:15Z) and S9w: GSP refused
 ; the golden channel with sysmem descriptors (0x1F); the sim requires
 ; (internalFlags & 0x3C) == 0x14 (error/ECC notifier types NONE), engineType ==
@@ -64,9 +65,6 @@
 ; kmemsysAssertSysmemFlushBufferValid_GB10B, which needs them before init).
 ; Events carry rpc_result 0 unless a fault sets sim_res (real GSP-RM: 0 on success).
 
-%ifndef BMB_FAULT
-%define BMB_FAULT 0
-%endif
 %define SIM_BOOT 0x1b2000a1             ; arch 0x1B in bits 29:24
 %define SIM_BAR1_VIRT 0x7ffe0200        ; MODE VIRTUAL (bit 9), TARGET VID_MEM, a PTR (gh100/dev_vm.h:76-83)
 %if BMB_STEP >= 9
@@ -210,7 +208,15 @@ sim_h_boot:
     mov eax,SIM_BOOT
     ret
 sim_h_vram:
+%ifdef X570E
+%if BMB_FAULT == 37
+    mov eax,72 << 10
+%else
+    mov eax,(PRO5000_FB >> 20) - 161    ; model firmware reservation (evidence/nvprobe.txt)
+%endif
+%else
     mov eax,32768
+%endif
     ret
 sim_h_fspver:
     mov eax,0x123
@@ -625,8 +631,10 @@ sim_gsp_boot:
 %endif
 %if BMB_STEP >= 9
     mov dword [sim_bar1],SIM_BAR1_VIRT  ; state load bound BAR1 virtual (doc 15)
+%ifndef X570E
     mov rax,0x800000000                 ; the edu device has no FB BAR: model the 5090's 32 GB
     mov [bar_len+8],rax                 ; (B0 line, s7log/06) for fb_page's bound, after B0 printed it
+%endif
 %endif
     lea rsi,[zero8]
     mov edx,1                           ; rpc_init_done_v17_00: NvBool bIsD3Hot

@@ -25,11 +25,27 @@ NVPROBE := build/nvprobe
 
 all: build/BOOTX64.EFI build/libgpu.so
 
+.PHONY: x570e-usb test-x570e
+x570e-usb:
+	python3 x570e/build.py $(if $(GGUF),--gguf "$(GGUF)") $(if $(PRO_GGUF),--pro-gguf "$(PRO_GGUF)") $(if $(filter 1,$(RTL_FIRST)),--rtl-first)
+
+test-x570e:
+	python3 tests/test_rtx3080.py
+	python3 tests/test_x570e_snp.py
+	python3 tests/test_x570e_chat.py
+	python3 tests/test_x570e_media.py
+
 build:
 	mkdir -p $@
 
 build/manifest.inc: tests/fixtures.py $(MODEL) $(FIRMWARE) | build
 	python3 $< "$(MODEL)" "$(FIRMWARE)"
+
+# GGUF media pack the supplied firmware directly. Verify it even if the user
+# switches to an older file, without requiring the legacy MODEL.DAT fixture.
+.PHONY: build/gguf_manifest.force
+build/gguf_manifest.inc: tests/fixtures.py build/gguf_manifest.force | build
+	python3 $< --firmware-only "$(FIRMWARE)"
 
 # Stamp so that switching TARGET (GA102 <-> AD102 bindata) regenerates the blobs and the EFI.
 build/.gsp-chip-$(GSP_CHIP): | build
@@ -44,7 +60,7 @@ OS_DEPS := $(wildcard os/*.inc)
 
 .PHONY: build/nasm.flags.force
 build/nasm.flags: build/nasm.flags.force | build
-	@printf '%s\n' '$(NASMFLAGS)' > $@.tmp
+	@printf '%s\n' '$(BAREMETAL_DEFINES)' '$(NASMFLAGS)' > $@.tmp
 	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
 
 # The flat EFI loader uses intentional absolute relocations, including in its PE fixups.
@@ -55,22 +71,22 @@ build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(G
 
 qwen35/build/qwen35_bm.bin: qwen35/Makefile qwen35/bm_qwen35_main.asm qwen35/bm_qwen35.ld \
 		../../shared/tokenizer.asm ../../shared/constants.inc \
-		gpu_strings.inc build/.gsp-chip-$(GSP_CHIP) \
+		gpu_strings.inc build/.gsp-chip-$(GSP_CHIP) build/nasm.flags \
 		$(wildcard ../kernels/$(KERNEL_DIR)/qwen35-moe/*.asm ../kernels/$(KERNEL_DIR)/qwen35-moe/*.inc)
 	$(MAKE) -C qwen35 GPU_ISA=$(KERNEL_DIR) TARGET_DEFINES="$(TARGET_DEFINES)"
 
-build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin build/manifest.inc build/ga102_blobs.inc build/nasm.flags
+build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin build/gguf_manifest.inc build/ga102_blobs.inc build/nasm.flags
 	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
 
 qwen35-efi: build/BOOTX64_QWEN35.EFI
 
 iso: build/BOOTX64_QWEN35.EFI
 	@if [ -z "$(GGUF)" ]; then echo "Usage: make iso GGUF=/path/to/model.gguf [PLE_GGUF=/path/to/ple.gguf] [TARGET=nvidia-ga10x] [ISO_OUT=out.iso]"; exit 1; fi
-	bash qwen35/pack_iso.sh "$(GGUF)" "$(ISO_OUT)" build/BOOTX64_QWEN35.EFI build/GSP.DAT "$(PLE_GGUF)"
+	bash qwen35/pack_iso.sh "$(GGUF)" "$(ISO_OUT)" build/BOOTX64_QWEN35.EFI "$(FIRMWARE)" "$(PLE_GGUF)"
 
 usb-img: build/BOOTX64_QWEN35.EFI
 	@if [ -z "$(GGUF)" ]; then echo "Usage: make usb-img GGUF=/path/to/model.gguf [PLE_GGUF=/path/to/ple.gguf] [TARGET=nvidia-ga10x] [USB_OUT=out-usb.img]"; exit 1; fi
-	bash qwen35/pack_usb.sh "$(GGUF)" "$(USB_OUT)" build/BOOTX64_QWEN35.EFI build/GSP.DAT "$(PLE_GGUF)"
+	bash qwen35/pack_usb.sh "$(GGUF)" "$(USB_OUT)" build/BOOTX64_QWEN35.EFI "$(FIRMWARE)" "$(PLE_GGUF)"
 
 # TARGET_DEFINES selects the target's GSP signature section in radix3.asm; the chip stamp
 # rebuilds these objects when TARGET switches between GA102 and AD102.

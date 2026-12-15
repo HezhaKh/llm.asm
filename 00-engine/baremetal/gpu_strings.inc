@@ -17,12 +17,17 @@
 %define GPU_COMPUTE  '0xC9C0'
 %define GPU_PCI_ID   '10de:2684'
 %else
+%ifdef GPU_TARGET_RTX3080
+%define GPU_CARD     'RTX 3080'
+%define GPU_PCI_ID   '10de:2206/2216/220a'
+%else
 %define GPU_CARD     'RTX 3090'
+%define GPU_PCI_ID   '10de:2204'
+%endif
 %define GPU_CHIP     'GA102'
 %define GPU_ARCH     'Ampere'
 %define GPU_SM       'SM86'
 %define GPU_COMPUTE  '0xC7C0'
-%define GPU_PCI_ID   '10de:2204'
 %endif
 
 %endif

@@ -17,12 +17,15 @@
 align 8, db 0
 gpu_pci_id_table:
     ; --- GA102 Desktop & Workstation (24 GB / 12 GB / 10 GB / 48 GB) ---
+%ifndef GPU_TARGET_RTX3080
     GPU_SKU 0x10de, 0x2204, 1, k_sku_3090,   k_tdp_350w
     GPU_SKU 0x10de, 0x2203, 1, k_sku_3090ti, k_tdp_450w
     GPU_SKU 0x10de, 0x2208, 1, k_sku_3080ti, k_tdp_350w
+%endif
     GPU_SKU 0x10de, 0x220a, 1, k_sku_3080_12,k_tdp_350w
     GPU_SKU 0x10de, 0x2206, 1, k_sku_3080,   k_tdp_320w
     GPU_SKU 0x10de, 0x2216, 1, k_sku_3080,   k_tdp_320w
+%ifndef GPU_TARGET_RTX3080
     GPU_SKU 0x10de, 0x2230, 1, k_sku_a6000,  k_tdp_300w
     GPU_SKU 0x10de, 0x2231, 1, k_sku_a5000,  k_tdp_230w
     GPU_SKU 0x10de, 0x2232, 1, k_sku_a4500,  k_tdp_200w
@@ -36,13 +39,17 @@ gpu_pci_id_table:
     GPU_SKU 0x10de, 0x24b0, 1, k_sku_a4000,  k_tdp_140w
     GPU_SKU 0x10de, 0x2503, 1, k_sku_3060,   k_tdp_170w
     GPU_SKU 0x10de, 0x2504, 1, k_sku_3060,   k_tdp_170w
+%endif
     dd 0, 0, 0, 0, 0, 0
 
+%ifndef GPU_TARGET_RTX3080
 k_sku_3090:    db ` GPU 0 :: RTX 3090 GA102 `,0
 k_sku_3090ti:  db ` GPU 0 :: RTX 3090 Ti GA102 `,0
 k_sku_3080ti:  db ` GPU 0 :: RTX 3080 Ti GA102 `,0
+%endif
 k_sku_3080_12: db ` GPU 0 :: RTX 3080 12G GA102 `,0
 k_sku_3080:    db ` GPU 0 :: RTX 3080 GA102 `,0
+%ifndef GPU_TARGET_RTX3080
 k_sku_a6000:   db ` GPU 0 :: RTX A6000 GA102 `,0
 k_sku_a5000:   db ` GPU 0 :: RTX A5000 GA102 `,0
 k_sku_a4500:   db ` GPU 0 :: RTX A4500 GA102 `,0
@@ -52,6 +59,7 @@ k_sku_3070:    db ` GPU 0 :: RTX 3070 GA104 `,0
 k_sku_3060ti:  db ` GPU 0 :: RTX 3060 Ti GA104 `,0
 k_sku_a4000:   db ` GPU 0 :: RTX A4000 GA104 `,0
 k_sku_3060:    db ` GPU 0 :: RTX 3060 GA106 `,0
+%endif
 k_sku_generic: db ` GPU 0 :: NVIDIA GA10x `,0
 
 k_arch_sm86:   db `ARCH : Ampere SM86 | GSP R610`,0

@@ -1,6 +1,6 @@
 """Binary audit of a BM-B image (09-bmb-design 2.3), extending the BM-A nvprobe audit.
 
-usage: bmb_audit.py STEP EFI [--fw 610|570] [--probe] [--engine MANIFEST_DIR]
+usage: bmb_audit.py STEP EFI [--fw 610|570] [--probe] [--engine MANIFEST_DIR] [--x570e]
 
 Re-assembles the image with a NASM symbol map (same bytes, checked), then
 disassembles .text with two disassemblers and checks:
@@ -71,6 +71,8 @@ step = int(sys.argv[1])
 efi = Path(sys.argv[2])
 fw = sys.argv[sys.argv.index("--fw") + 1] if "--fw" in sys.argv else re.search(r"bmb-(\d+)-", str(efi))[1]
 probe = "--probe" in sys.argv
+x570e = "--x570e" in sys.argv
+profile = ["-DX570E"] if x570e else []
 # --engine DIR: an M3/M5 image (bmb.asm -DBMB_ENGINE, gb20x_m3_bmb.inc); DIR holds
 # its manifest (make m3hw: build/bmload-m3hw; make m5hw: build/bmload-m5hw).
 # --blob BIN ELF ENTRY_SYM: override embedded engine blob (defaults to M3's dense blob).
@@ -105,7 +107,7 @@ def assemble(tmp, defs):
     """Assemble bmb.asm with a symbol map: (image bytes or None, {symbol: address})."""
     out, mapf = Path(tmp) / "m.efi", Path(tmp) / "m.map"
     r = subprocess.run(["nasm", "-Werror", f"-Ibuild/bmb-fw-{fw}/", f"-DBMB_STEP={step}",
-                        f"-DBMB_FW={fw}", *engine, *defs, f"-DBMB_MAP={mapf}", "-f", "bin",
+                        f"-DBMB_FW={fw}", *profile, *engine, *defs, f"-DBMB_MAP={mapf}", "-f", "bin",
                         "drivers/nvidia_gb20x/bmb.asm", "-o", str(out)], cwd=root, capture_output=True, text=True)
     if r.returncode:
         return None, {}
@@ -134,7 +136,7 @@ def make_func_of(addr):
 with tempfile.TemporaryDirectory() as tmp:
     mapped, addr = assemble(tmp, ["-DBMB_PROBE=1"] if probe else [])
     check(mapped == img, f"image re-assembles byte-identical from source at BMB_STEP={step} BMB_FW={fw}"
-          + (" BMB_PROBE=1" if probe else "") + " (no test seams)")
+          + (" X570E" if x570e else "") + (" BMB_PROBE=1" if probe else "") + " (no test seams)")
     if probe:
         plain_img, plain_addr = assemble(tmp, [])
     if engine:
@@ -420,6 +422,28 @@ def before_call(fname, callee, n=6):
     return []
 
 
+if x570e:
+    # Reject a generic GB20x image even if its only installed GPU happens
+    # to be a PRO 5000. Both IDs must gate the first BAR0 read in discovery.
+    scan = before_call("find_gpu", "gpu_rd32", 24)
+    gates = [i for i, t in enumerate(scan) if t in ("cmp eax, 0x2bb310de", "cmp eax, 0x204d")]
+    check([scan[i] for i in gates] == ["cmp eax, 0x2bb310de", "cmp eax, 0x204d"]
+          and all(scan[i + 1].startswith("jne ") for i in gates)
+          and scan[gates[0] + 1] == scan[gates[1] + 1]
+          and "mov edx, 0x2c" in scan[gates[0]:gates[1]],
+          "X570-E: nonmatching PCI ID and subsystem device skip to the next handle before BAR0")
+    b0 = [t for a, t in reach if func_of(a) == "b0_preflight"]
+    check("cmp ebx, 0xb000" in b0 and "cmp ebx, 0xc000" in b0,
+          "X570-E: B0 checks usable memory on the 48 GiB board")
+    check(any(t == "mov qword ptr [rdi + 0x80], 0x8900000" for a, t in reach if func_of(a) == "build_wpr_meta"),
+          "X570-E: GSP heap request is 137 MiB for 48 GiB GB202")
+    if step >= 9:
+        check(any("0x20000000" in t and t.startswith("cmp qword ptr") for t in b0)
+              and not any(t in ("add edi, 0x502c90", "add edi, 0x502c98")
+                          for a, t in reach if func_of(a) == "gr_regs"),
+              "X570-E: B0 checks the BAR1 aperture and diagnostics skip the 5090-specific GPC probes")
+
+
 GPU_PATHS = {"gpu_rd32", "gpu_wr32", "dump_gsp_state", "b9_report", "bm_off", "bm_enable", "bm_restore",
              "print_wpr2", "dump_fsp_scratch", "print_flush", "doorbell", "chk_unloaded", "chk_halted",
              "b10_unload", "b11_reads", "queue_unload", "fb_page"}
@@ -579,14 +603,16 @@ if log:
             return any(re.search(rf"# 0x{addr[sym] + off:x}$", t) for t in pre)
         rd = [o for _, f, o, _ in gpu_sites(reach, addr, func_of, "gpu_rd32") if f == "fb_page"]
         gate = next((i for i, t in enumerate(pre) if t == "test eax, 0xe00"), None)
+        # X570-E: 6 upper pages, 64 PTs (128 MiB arena) and 96 PD0s (48 GiB FB).
+        twin = 0xa6000 if x570e else 0x85000
         guards = {"4 KB aligned": "test ebx, 0xfff" in pre, "m2_fb": ref("m2_fb"), "m2_tbase": ref("m2_tbase"),
                   "m2_tbytes": ref("m2_tbytes"), "F_PT 0x100000": "add rax, 0x100000" in pre,
-                  "M2_TWIN 0x85000": "cmp rcx, 0x85000" in pre, "FB BAR length (bar_len+8)": ref("bar_len", 8),
+                  f"M2_TWIN {twin:#x}": f"cmp rcx, {twin:#x}" in pre, "FB BAR length (bar_len+8)": ref("bar_len", 8),
                   "WPR2 LO/HI then BAR1 block read": rd == [0x1fa824, 0x1fa828, BAR1_BLOCK],
                   "BAR1 physical gate": gate is not None and pre[gate + 1].startswith("jne")}
         check(all(guards.values()), f"fb_page checks bounds, WPR2 and BAR1 physical before any BAR1 access "
               f"{[k for k, v in guards.items() if not v]}")
-        check(0x100000 + 0x85000 <= 0x200000, "fb_page table window [F_PT, F_PT + M2_TWIN) below A_CTX")
+        check(0x100000 + twin <= 0x200000, "fb_page table window [F_PT, F_PT + M2_TWIN) below A_CTX")
         fsites = [(t, w) for _, f, t, w in sites if f == "fb_page"]
         check(sorted(t for t, _ in fsites) == ["PciIo+16", "PciIo+24"]
               and all("mov edx, 0x1" in w and "mov rcx, rbx" in w for _, w in fsites),

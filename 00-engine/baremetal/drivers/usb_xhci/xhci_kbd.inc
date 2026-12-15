@@ -6,7 +6,7 @@
 ; standard PCIe xHCI controllers, and QEMU qemu-xhci after ExitBootServices.
 ;
 ; Expects from loader.asm / discovery.inc / state.inc:
-;   xhci_count, xhci_ecam[2], xhci_bar0[2] (BAR0 already mapped UC by build_tables)
+;   xhci_count, xhci_ecam[XHCI_CAPACITY], xhci_bar0[XHCI_CAPACITY] (BAR0 mapped UC)
 ;   xhci_dma_pa (256 KiB zeroed/allocated physical DMA block < 4 GiB, 4 KiB aligned)
 ;
 ; Public API:

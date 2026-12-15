@@ -13,7 +13,11 @@
 ; Every entry point preserves all registers except rax.
 ; ============================================================================
 
+; X570-E emits the table with its data (snp_data.inc). Keep the original
+; layout for other builds.
+%ifndef X570E
 %include "drivers/net_snp/pci_ids.inc"
+%endif
 
 %define NS_BS_FREE_POOL 72
 %define NS_BS_HANDLE_PROTOCOL 152

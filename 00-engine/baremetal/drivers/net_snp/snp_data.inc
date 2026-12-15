@@ -1,4 +1,9 @@
 ; drivers/net_snp/snp_data.inc - read-only data for drivers/net_snp/snp.inc
+%ifdef X570E
+; The Realtek vendor ID starts with 0xec, which would decode as IN in
+; BM-B's linear code audit if emitted between functions.
+%include "drivers/net_snp/pci_ids.inc"
+%endif
 %macro ns_guid 11
     dd %1
     dw %2,%3

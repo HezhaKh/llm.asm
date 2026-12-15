@@ -104,6 +104,9 @@
 %endif
 %ifdef BMB_SIM
 %define BMB_SIM_ID 0x11e81234           ; QEMU edu device, vendor 1234 device 11e8
+%ifndef BMB_FAULT
+%define BMB_FAULT 0
+%endif
 %endif
 %ifdef BMB_DUMP
 %ifndef BMB_SIM
@@ -181,6 +184,17 @@
 ; GPU identity and BAR0 registers (09-bmb-design 1.1; values read by BM-A in 05).
 %define NV_VENDOR 0x10de
 %define GB20X_ARCH 0x1b
+%ifdef X570E
+; NVIDIA/open-gpu-kernel-modules README, supported GPU table. 2BB3 is
+; shared with the 72 GiB board (subdevice 227A). 204D covers the 48 GiB
+; boards from NVIDIA, Dell, HP and Lenovo irrespective of subsystem vendor.
+%define PRO5000_ID 0x2bb310de
+%define PRO5000_SUBDEVICE 0x204d
+%define PRO5000_FB (48 << 30)
+; 0x1183a4 is usable MiB, not nominal capacity (see evidence/nvprobe.txt).
+; Allow for ECC and firmware reservations only after the exact PCI match.
+%define PRO5000_FB_MIN (44 << 30)
+%endif
 %define NV_PMC_BOOT_0 0x000000
 %define NV_PMC_BOOT_42 0x000a00
 %define NV_PBUS_SW_SCRATCH_FMC_ERROR 0x0014dc
@@ -609,6 +623,15 @@ b0_preflight:
     cmp eax,2
     jne .fail_cmd
     call read_bars
+%ifdef X570E
+%if BMB_STEP >= 9
+    ; BAR1 is a PCI aperture, not a VRAM size. Only the table window
+    ; above the 256 MiB scanout reservation needs CPU access. Check the
+    ; actual window again once GSP has supplied its FB region list.
+    cmp qword [bar_len+8],0x20000000
+    jb .fail_bar1
+%endif
+%endif
     call find_pcie_cap
     ; Identity.
     mov edi,NV_PMC_BOOT_0
@@ -635,6 +658,17 @@ b0_preflight:
     and eax,0x3f
     cmp eax,GB20X_ARCH
     jne .fail_arch
+%ifdef X570E
+    mov eax,[boot42]
+    shr eax,20
+    and eax,0xf
+    cmp eax,2                           ; GB202 implementation, not GB203+
+    jne .fail_impl
+    cmp ebx,PRO5000_FB_MIN >> 20
+    jb .fail_fb
+    cmp ebx,PRO5000_FB >> 20
+    ja .fail_fb
+%endif
     ; FSP boot complete: poll I2CS_SCRATCH for 0xFF, at most 5 s.
     poll_until chk_fsp_ready,5000
     mov ebx,eax
@@ -704,6 +738,19 @@ b0_preflight:
 .fail_arch:
     say k_e_arch
     jmp .fail
+%ifdef X570E
+%if BMB_STEP >= 9
+.fail_bar1:
+    say k_e_bar1
+    jmp .fail
+%endif
+.fail_impl:
+    say k_e_impl
+    jmp .fail
+.fail_fb:
+    say k_e_fb
+    jmp .fail
+%endif
 .fail_fsp:
     say k_e_fsp
     jmp .fail
@@ -766,8 +813,19 @@ find_gpu:
     cmp eax,BMB_SIM_ID
     jne .next
 %else
+%ifdef X570E
+    ; Ignore the 3080 before *any* BAR access, in either PCI order.
+    cmp eax,PRO5000_ID
+    jne .next
+    mov edx,0x2c
+    call cfg_read32
+    shr eax,16
+    cmp eax,PRO5000_SUBDEVICE
+    jne .next
+%else
     cmp ax,NV_VENDOR
     jne .next
+%endif
     mov edx,8
     call cfg_read32
     mov [cfg_class],eax
@@ -876,6 +934,18 @@ read_bars:
     inc r12d
     cmp r12d,6
     jb .bar
+%ifdef X570E
+%ifdef BMB_SIM
+    ; QEMU edu has no framebuffer BAR. Model a power-of-two aperture
+    ; distinct from the 48 GiB physical framebuffer.
+%if BMB_FAULT == 38
+    mov eax,1 << 28                     ; only 256 MiB with ReBAR off
+%else
+    mov rax,1 << 36
+%endif
+    mov [bar_len+8],rax
+%endif
+%endif
     show64 k_bar0,[bar_base]
     show64 k_len,[bar_len]
     say k_nl
@@ -3705,7 +3775,16 @@ k_b0: db 'B0 preflight (reads only)',10,0
 k_gpu: db 'GPU ',0
 k_rev: db ' rev ',0
 k_sub: db ' sub ',0
+%ifdef X570E
+k_no_gpu: db 'X570-E: no accessible RTX PRO 5000 Blackwell 48 GB (10de:2bb3, subdevice 204d).',10,0
+%if BMB_STEP >= 9
+k_e_bar1: db 'X0: BAR1 below 512 MiB. Check Above 4G Decoding and Re-Size BAR.',10,0
+%endif
+k_e_impl: db 'X0: expected a GB202 GPU.',10,0
+k_e_fb: db 'X0: unexpected usable VRAM for the 48 GB RTX PRO 5000.',10,0
+%else
 k_no_gpu: db 'No GB202: no 10de display device with arch 0x1B.',10,0
+%endif
 k_cmd: db 'PCI command ',0
 k_cmd_after: db 'PCI command after restore ',0
 k_bm_off_status: db 'Attributes Disable BUS_MASTER status ',0

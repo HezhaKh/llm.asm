@@ -268,7 +268,14 @@
 %define F_CINST 0x8000                  ; compute: instance + RAMFC, method buffer at +0x1000
 %define F_EINST 0x10000                 ; copy: same
 %define F_PT 0x100000                   ; S9l page tables, arena layout A_PD4..A_PT+ (table window, fb_page)
+%ifdef X570E
+; m2_fb_pick caps the arena at M2_FB_BYTES. Its 4 KiB PTs cover 2 MiB
+; each, then eh_map_vram appends one PD0 page per 512 MiB of framebuffer.
+; Worst case: 6 + 64 + 96 pages, still wholly below A_CTX.
+%define M2_TWIN (A_PT + ((M2_FB_BYTES >> 21) + (PRO5000_FB >> 29)) * 0x1000)
+%else
 %define M2_TWIN (A_PT + (M2_MAX >> 21) * 0x1000) ; largest table window: 127 page tables
+%endif
 %define M2_RING 32                      ; GPFIFO entries
 %define M2_MTHD 0x5000
 %if F_PT < F_EINST + 0x1000 + M2_MTHD || F_PT + M2_TWIN > A_CTX
@@ -1523,6 +1530,10 @@ m2_fb_pick:
     add rcx,rax
     cmp byte [rcx+30],0                         ; bProtected
     jne .next
+%ifdef X570E
+    cmp byte [rcx+31],0                         ; same exclusion as eh_carve
+    jne .next
+%endif
     mov rax,[rcx+8]
     sub rax,[rcx+16]                            ; limit less reserved
     jb .next
@@ -1551,12 +1562,24 @@ m2_fb_pick:
     ja .bad
     cmp qword [m2_size],M2_FB_BYTES
     ja .bad
+%ifdef X570E
+    lea rcx,[rax+F_PT+M2_TWIN]                  ; exclusive end of the BAR1 window
+    cmp rcx,[bar_len+8]
+    ja .bar_short
+%endif
     mov [m2_fb],rax
     show64 k_m2_fb,rax
     say k_nl
     mov eax,1
     pop rbx
     ret
+%ifdef X570E
+.bar_short:
+    say k_m2_bar_short
+    xor eax,eax
+    pop rbx
+    ret
+%endif
 .bad:
     say k_m2_fb_bad
     xor eax,eax
@@ -2483,6 +2506,9 @@ gr_regs:
     cmp ebx,16
     jb .mbox
     say k_nl
+%ifndef X570E
+    ; The optional per-GPC probes below assume the 5090's enabled GPC
+    ; layout. Keep only the global registers and FECS mailbox on 2BB3.
     say k_gr_gpc0
     xor ebx,ebx
 .gpc0:
@@ -2524,6 +2550,7 @@ gr_regs:
     cmp ebx,M2_GPCS
     jb .g16
     say k_nl
+%endif
     pop rbx
     ret
 
@@ -2634,9 +2661,11 @@ k_gr_late: db 'GR state 200 ms later:',10,0
 k_gr_err: db 'GR state in this dump (reads only):',10,0
 k_gr_top: db 'GR 400100 400108 400118 FECS 409C18 4096E4:',0
 k_gr_mbox: db 'FECS mailbox 409800..83C:',0
+%ifndef X570E
 k_gr_gpc0: db 'GPC0..10 exception 2C90:',0
 k_gr_gpc8: db 'GPC0..10 2C98:',0
 k_gr_g16: db 'GPC6..10 at stride 10000, 2C90 2C98 pairs:',0
+%endif
 k_gr_m2s: db 'GR state at M2 start, before any M2 RPC (reads only):',10,0
 k_gr_chan: db 'GR state after the golden channel, before the promote:',10,0
 k_gr_prom: db 'GR state after the promote, before CE97:',10,0
@@ -2665,6 +2694,9 @@ k_sfb_get: db '  shadow fault queue get ',0
 k_sfb_put: db ' put ',0
 k_sfb_pkt: db '  MMU fault packet:',0
 k_m2_fb_bad: db 'M2: no unprotected FB region holds a 128 MB slab at 256 MB or above.',10,0
+%ifdef X570E
+k_m2_bar_short: db 'M2: BAR1 does not cover the selected FB page tables.',10,0
+%endif
 k_m2_gtry: db 'golden channel shape ',0
 k_m2_gok: db 'golden channel accepted, shape ',0
 k_m2_utry: db 'user channel shape ',0

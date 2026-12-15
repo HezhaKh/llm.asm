@@ -2,8 +2,8 @@
 ; gpu/ga102_qwen35.inc - Zero-Linux Bare-Metal Qwen3.5 (0.8B / 35B-A3B) Bridge
 ;
 ; Included only when assembling with -DQWEN35_ENGINE.
-; 1. Pre-ExitBootServices: loads GSP.DAT from ESP + >4 GiB GGUF via UEFI
-;    EFI_BLOCK_IO_PROTOCOL (scanning fixed 104 MiB "ASMLGGUF" superblock).
+; 1. Pre-ExitBootServices: loads GSP.DAT from ESP and GGUF via UEFI BlockIO
+;    (104 MiB "ASMLGGUF" superblock) or, for X570E_USB, from the same ESP.
 ; 2. Post-M2: copies 337 KB qwen35_bm.bin to mapped VA 0x400000 and provides
 ;    the bare-metal gpu_alloc / gpu_dma_copy / gpu_submit_compute / GOP UI ABI.
 ; ============================================================================
@@ -15,22 +15,25 @@
 
 ; ----------------------------------------------------------------------------
 ; load_qwen35_payloads() - called BEFORE ExitBootServices (replaces M0 MODEL.DAT)
-; Loads GSP.DAT from FAT ESP, allocates 32 MiB engine arena + 32 MiB sysmem
-; pool, and streams arbitrary-size (>4 GiB) GGUF from BlockIO into RAM!
+; Loads GSP.DAT and the model, and allocates the engine arena and sysmem pool.
 ; ----------------------------------------------------------------------------
 load_qwen35_payloads:
-    ; 1. Load GSP.DAT (manifest entry #1) into payloads[1] using existing load_file
+    ; 1. Keep GSP.DAT in the M1 firmware slot.
     lea r12,[manifest]
-    ; Skip entry #0 (MODEL.DAT)
-    lea r12,[r12+16]
-.sk0:
-    add r12,2
-    cmp word [r12-2],0
-    jne .sk0
-    add r12,7
-    and r12,-8
     lea r13,[payloads+16]
     call load_file
+
+%ifdef X570E_USB
+    ; Only read the model on the volume that supplied this EFI, before closing
+    ; its root handle. load_file writes {base,size} and checks magic and CRC32.
+    say k_q35_loading
+    lea r12,[x570e_model]
+    lea r13,[q35_gguf_pa]               ; q35_gguf_size immediately follows
+    call load_file
+    mov qword [q35_ple_pa],0
+    mov qword [q35_ple_size],0
+    call q35_gguf_name_to_http
+%endif
 
     ; Close FAT volume handle
     mov rdi,[volume]
@@ -46,7 +49,7 @@ load_qwen35_payloads:
     boot_call 40
     checked
 
-    ; 3. Allocate 32 MiB identity-mapped coherent sysmem pool (<40-bit PA == GPU VA!)
+    ; 3. Allocate 64 MiB identity-mapped coherent sysmem pool (<40-bit PA == GPU VA!)
     xor edi,edi
     mov esi,2
     mov edx,Q35_SYSPOOL_PAGES
@@ -54,6 +57,9 @@ load_qwen35_payloads:
     boot_call 40
     checked
 
+%ifdef X570E_USB
+    ret
+%else
     ; 4. Scan all EFI_BLOCK_IO_PROTOCOL handles for our "ASMLGGUF" superblock at 104 MiB
     mov edi,2                           ; ByProtocol
     lea rsi,[block_io_guid]
@@ -236,6 +242,7 @@ load_qwen35_payloads:
 .rd_done:
     pop rbp
     ret
+%endif
 
 ; ----------------------------------------------------------------------------
 ; bm_gpu_alloc(rdi=size, rsi=flags) -> rax=gpu_va (0 on failure)

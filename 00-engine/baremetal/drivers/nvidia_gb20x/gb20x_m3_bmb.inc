@@ -56,6 +56,16 @@
 %include "net/tcp_layout.inc"
 %include "load/bm_model.inc"
 %include "manifest_defs.inc"
+%ifdef X570E
+%ifndef BM_M5
+%error "X570-E USB media use the M5 Qwen3.5 engine"
+%endif
+%if LOAD_FILES != 1
+%error "X570-E USB media require one complete GGUF"
+%endif
+%define X570E_LOCAL_MODEL
+%include "x570e/usb.inc"
+%endif
 
 %macro M3B_NS_ON 0
 %define watchdog m3b_watchdog
@@ -121,10 +131,21 @@ bm_engine_fetch:
     lea rdi,[m3b_k_fetch]
     call puts
     call sha256_detect
+%ifdef X570E_LOCAL_MODEL
+    call x570e_mode
+    test eax,eax
+    jz .fail
+    cmp eax,1
+    jne .network
+    call net_calibrate_tsc              ; timing only, no NIC in console mode
+    jmp .load
+.network:
+%endif
     call net_stack_init
     test eax,eax
     jz .fail
     mov byte [m3b_net_up],1
+.load:
     call load_all
     cmp byte [load_all_ok],0
     je .fail
@@ -451,8 +472,12 @@ m3b_key_stop:
 %macro M3B_DATA 0
 M3_DATA
 %ifdef BM_M5
+%ifdef X570E_LOCAL_MODEL
+X570E_USB_DATA
+%else
 m3b_k_fetch: db 'M5: model over the LAN into RAM (address and token below)',13,10,0
 m3b_k_fetched: db 'M5: model in RAM; the engine runs after M2, HTTP on the address above',13,10,0
+%endif
 m3b_k_fetch_fail: db 'M5: no model, stopping before any GPU step',13,10,0
 m3b_k_eh_fail: db 'M5: eh_init failed, why ',0
 m3b_k_skip: db 'M5: skipped (M2 did not pass or no model)',13,10,0

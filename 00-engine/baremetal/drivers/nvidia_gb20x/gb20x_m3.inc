@@ -34,9 +34,18 @@
 %endif
 %define M3_OUT_CHUNK 240
 
+%ifdef X570E
+%ifdef BM_M5
+%ifdef BMB_ENGINE
+%define M5_LOCAL_CHAT
+%include "x570e/chat.inc"
+%endif
+%endif
+%endif
+
 ; m3_run(rdi = bm_model) -> eax = 1 self-test ran and serving ended by key,
 ; 0 otherwise (m3_why: 1 model, 2 AVX, 3 blob memory, 4 blob header,
-; 5 engine error, 6 GPU fault, 7 GPU fault while serving).
+; 5 engine error, 6 GPU fault, 7 GPU fault while serving, 8 local console unavailable).
 m3_run:
     push rbx
     push r12
@@ -116,6 +125,15 @@ m3_run:
     test r12,r12
     jnz .fail
     ; serve
+%ifdef M5_LOCAL_CHAT
+    cmp byte [m3b_net_up],0
+    jne .http
+    call x570e_chat
+    test eax,eax
+    jz .fail
+    jmp .served
+.http:
+%endif
     lea rdi,[m3_k_model_name]
     call http_set_model_name
     lea rdi,[m3_http_generate]
@@ -123,6 +141,7 @@ m3_run:
     lea rdi,[m3_k_serving]
     call m3_say
     call m3_serve
+.served:
     mov byte [m3_why],7
     cmp byte [m3_dead],0
     jne .fail
@@ -357,7 +376,12 @@ m3_serve:
 
 %macro M3_DATA 0
 %ifdef BM_M5
+%ifdef M5_LOCAL_CHAT
+X570E_CHAT_DATA
+m3_k_model_name: db 'qwen3.5',0
+%else
 m3_k_model_name: db 'qwen3.5-35b-a3b',0
+%endif
 m3_k_blob: db 'M5 blob at ',0
 m3_k_rc: db 'M5 engine rc ',0
 m3_k_fault: db ' fault ',0

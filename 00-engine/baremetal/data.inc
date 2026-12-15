@@ -288,11 +288,15 @@ m2_sass_hello:
 m2_sass_hello_end:
 M2_SASS_HELLO_SIZE equ (m2_sass_hello_end - m2_sass_hello)
 %ifdef QWEN35_ENGINE
+%ifdef X570E_USB
+k_q35_loading: db `Loading QWEN.GGU from boot volume...\r\n`,0
+%else
 block_io_guid: dd 0x964e5b21
     dw 0x6459,0x11d2
     db 0x8e,0x39,0,0xa0,0xc9,0x69,0x72,0x3b
 k_q35_loading: db `Loading GGUF via UEFI BlockIO: `,0
 k_q35_mib:     db ` MiB `,0
+%endif
 k_q35_loaded:  db `GGUF v3 loaded into RAM OK!\r\n`,0
 ; GGUF scalar sizes by type id 0..12 (u8 i8 u16 i16 u32 i32 f32 bool string array u64 i64 f64)
 q35_gguf_tsize: db 1,1,2,2,4,4,4,1,0,0,8,8,8
@@ -315,15 +319,14 @@ k_st_prefill:  db `PREFILLING`,0
 k_st_decode:   db `INFERRING `,0
 k_hud_c1:      db ` GPU 0 :: `, GPU_CARD, ` `, GPU_CHIP, ` `,0
 k_hud_c2:      db ` GPU COMPUTE UTIL (NVTOP) `,0
-k_hud_c3:      db ` GDDR6X MEMORY (24 GB) `,0
+k_hud_c3:      db ` GDDR6X MEMORY `,0
 k_hud_c4:      db ` INFERENCE & CONTEXT `,0
 k_hud_c5:      db ` RING-0 RUNTIME `,0
 k_hud_pcie:    db `PCIe : Gen`,0
 k_hud_x:       db ` x`,0
-k_hud_devid:   db `ID: 10DE:2204`,0
 k_hud_arch:    db `ARCH : `, GPU_ARCH, ` `, GPU_SM, ` | GSP R610`,0
 k_hud_pstat:   db `PSTAT: P`,0
-k_hud_boost:   db `(BOOST 2X | 350W)`,0
+k_hud_boost:   db `(BOOST 2X)`,0
 k_hud_temp:    db `TEMP : `,0
 k_hud_degc:    db `C`,0
 k_hud_95c:     db `95C`,0
@@ -426,7 +429,7 @@ k_m3_ready:   db `*** M3 READY: Qwen3-0.6B Q8_0 LIVE ON `, GPU_CARD, ` (ZERO LIN
 k_m3_nomodel: db `M3: MODEL.DAT not loaded (skipping inference; staying in m0> shell)\r\n`,0
 k_m3_gpu_err: db `[GPU forward timeout/error]\r\n`,0
 k_m3_smoke_prompt: db `Explain in two short sentences what a GPU is.`,0
-k_ui_hdr:     db `ZERO LINUX  |  `, GPU_CARD, ` `, GPU_CHIP, ` 24GB  |  PURE x86-64 NASM + `, GPU_SM, ` SASS  |  Qwen3-0.6B Q8_0  |  /help`,0
+k_ui_hdr:     db `ZERO LINUX  |  `, GPU_CARD, ` `, GPU_CHIP, `  |  PURE x86-64 NASM + `, GPU_SM, ` SASS  |  Qwen3-0.6B Q8_0  |  /help`,0
 k_ui_banner1: db `Bare-Metal `, GPU_CARD, ` LLM Online (Zero Linux, Zero nvidia.ko, Zero CUDA, Zero C)\r\n`,0
 k_ui_banner2: db `145 chained `, GPU_SM, ` SASS kernels on `, GPU_CHIP, ` | Type below (PS/2 or COM1) | /clear /think /help\r\n`,0
 k_ui_you:     db `You> `,0

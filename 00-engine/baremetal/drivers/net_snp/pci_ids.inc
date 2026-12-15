@@ -13,12 +13,27 @@
 
 align 8, db 0
 net_pci_id_table:
+%ifdef X570E
+    ; ROG Strix X570-E Gaming. SNP selection precedes link polling, so
+    ; prefer the wired port in use when firmware exposes both controllers.
+%ifdef X570E_RTL_FIRST
+    NET_SKU 0x10ec, 0x8125, k_nic_rtl8125
+    NET_SKU 0x8086, 0x1539, k_nic_i211
+%else
+    NET_SKU 0x8086, 0x1539, k_nic_i211
+    NET_SKU 0x10ec, 0x8125, k_nic_rtl8125
+%endif
+%endif
     NET_SKU 0x1d6a, 0x94c0, k_nic_aqc113    ; Marvell AQtion AQC113CS 10G
     NET_SKU 0x8086, 0x15f3, k_nic_i225v     ; Intel I225-V 2.5G
     NET_SKU 0x8086, 0x10d3, k_nic_82574l    ; QEMU e1000e
     NET_SKU 0x8086, 0x100e, k_nic_82540em   ; QEMU e1000
     dd 0, 0, 0, 0
 
+%ifdef X570E
+k_nic_i211:    db `I211-AT (SNP)`,0
+k_nic_rtl8125: db `RTL8125 (SNP)`,0
+%endif
 k_nic_aqc113:  db `AQC113 (SNP)`,0
 k_nic_i225v:   db `I225-V (SNP)`,0
 k_nic_82574l:  db `e1000e (SNP)`,0

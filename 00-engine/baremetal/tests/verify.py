@@ -16,6 +16,7 @@ layout, transport = oracle(sys.argv[2])
 # fw_sections picks the signature section of the target libgpu.so was built for (radix3.asm).
 # Offsets are for the pinned 610.43.02 gsp_ga10x.bin.
 SIGNATURES = {"nvidia-ga10x": ("GA10x", 0x505e06e), "nvidia-ad10x": ("AD10x", 0x505d06e)}
+SIGNATURES["nvidia-rtx3080"] = SIGNATURES["nvidia-ga10x"]
 TARGET = sys.argv[3] if len(sys.argv) > 3 else "nvidia-ga10x"
 assert TARGET in SIGNATURES, f"no firmware signature expectation for TARGET={TARGET}"
 lib = C.CDLL("build/libgpu.so")

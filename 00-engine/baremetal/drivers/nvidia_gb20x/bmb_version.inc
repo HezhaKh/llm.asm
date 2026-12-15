@@ -64,7 +64,13 @@
 ; Release-independent values (both 570 and 610).
 %define FWIMAGE_OFF 0x40                ; .fwimage file offset in both ELFs
 %define SIG_BYTES 4096                  ; .fwsignature_gb20x
+%ifndef X570E
 %define GSP_FW_HEAP 0x8700000           ; OG610 kernel_gsp.c:6417-6470; TG ip.py:473
+%else
+; R610 _kgspCalculateFwHeapSize (kernel_gsp.c, gsp_fw_heap.h) for GB202:
+; 22 MiB OS + 14 MiB base + 96 MiB clients + ceil(48 * 96 KiB / MiB).
+%define GSP_FW_HEAP (137 << 20)
+%endif
 %define FRTS_BYTES 0x100000             ; NV gsp/gh100.c:163; TG ip.py:474
 %define VGA_WORKSPACE 0x20000           ; OG610 kernel_gsp_gh100.c:326
 %define COT_VERSION 2                   ; GB202: NV fsp/gb202.c:32; TG ip.py:347

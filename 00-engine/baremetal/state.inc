@@ -328,8 +328,13 @@ efi_conout_en:      resb 1
 is_hypervisor:      resb 1
 xhci_active:        resb 1
 xhci_count:         resd 1
-xhci_ecam:          resq 2
-xhci_bar0:          resq 2
+%ifdef GPU_TARGET_RTX3080
+XHCI_CAPACITY       equ 4   ; X570 can expose both CPU and chipset controllers
+%else
+XHCI_CAPACITY       equ 2
+%endif
+xhci_ecam:          resq XHCI_CAPACITY
+xhci_bar0:          resq XHCI_CAPACITY
 xhci_dma_pa:        resq 1
 xhci_kbuf_head:     resd 1
 xhci_kbuf_tail:     resd 1

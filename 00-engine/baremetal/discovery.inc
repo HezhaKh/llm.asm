@@ -257,7 +257,7 @@ scan_pci:
     cmp eax,0x0c0330
     jne .record
     mov eax,[xhci_count]
-    cmp eax,2
+    cmp eax,XHCI_CAPACITY
     jae .record
     lea r10,[xhci_ecam]
     mov [r10+rax*8],rsi

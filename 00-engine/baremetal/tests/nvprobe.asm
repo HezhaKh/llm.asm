@@ -180,6 +180,17 @@ probe_pci:
     jmp .next
 .match:
     inc qword [match_count]
+%ifdef X570E
+    mov edx,0x2c
+    lea r8,[cfg_subsystem]
+    call cfg_read
+    js .no_subsystem
+    say k_subsystem
+    movzx eax,word [cfg_subsystem+2]
+    mov ecx,4
+    call print_hex
+.no_subsystem:
+%endif
     say k_nl
     call probe_gpu
 .next:
@@ -288,6 +299,14 @@ probe_gpu:
     say k_decode_off
     ret
 .registers:
+%ifdef X570E
+    ; The register table is specific to Blackwell. Show PCI data only
+    ; for the 3080 and other adapters in this workstation.
+    cmp dword [cfg_id],0x2bb310de
+    je .gb202
+    ret
+.gb202:
+%endif
     lea r12,[registers]
 .register:
     mov dword [mmio_value],0
@@ -636,6 +655,9 @@ k_handles: db 'PCI I/O handles: ',0
 k_display: db 'display ',0
 k_no_location: db '????:??:??.?',0
 k_class: db ' class ',0
+%ifdef X570E
+k_subsystem: db ' subdevice ',0
+%endif
 k_skip: db ' skipped',10,0
 k_no_gpu: db 'no 10de display device',10,0
 k_command: db '  command ',0
@@ -673,6 +695,10 @@ align 512, db 0
 data_end:
 absolute data_end
 con_in: resq 1
+%ifdef X570E
+cfg_subsystem: resd 1
+    alignb 8
+%endif
 con_out: resq 1
 bs: resq 1
 handle_count: resq 1

@@ -91,6 +91,33 @@ m1_rm:
     test eax,eax
     jz .bad_static
     call m_print_static
+%ifdef X570E
+    ; Cross-check GSP's own FB length and usable region bounds before
+    ; creating a client. A 64 GiB PCI aperture does not imply 64 GiB VRAM.
+    mov rdx,[m_sum]
+    mov rax,PRO5000_FB_MIN
+    cmp rdx,rax
+    jb .bad_static
+    mov rax,PRO5000_FB
+    cmp rdx,rax
+    ja .bad_static
+    mov ecx,[m_static+STATIC_REGION_COUNT]
+    test ecx,ecx
+    jz .bad_static
+    lea rsi,[m_static+STATIC_REGION_ARRAY]
+.check_fb:
+    cmp byte [rsi+30],0                 ; protected regions are never mapped
+    jne .next_fb
+    mov rax,[rsi+8]                     ; inclusive limit minus reserved tail
+    sub rax,[rsi+16]
+    jb .next_fb                         ; empty region, rejected by m2_fb_pick
+    cmp rax,rdx
+    jae .bad_static
+.next_fb:
+    add rsi,STATIC_REGION_BYTES
+    dec ecx
+    jnz .check_fb
+%endif
 
     mov byte [m_step],2
     call m_clear
@@ -161,6 +188,10 @@ m1_rm:
     say k_nl
     cmp dword [rx_wire+48+M_CTL_HDR],M_ARCH_GB200
     jne .fail
+%ifdef X570E
+    cmp dword [rx_wire+48+M_CTL_HDR+4],2         ; GB202
+    jne .fail
+%endif
 
     mov byte [m_step],7
     call m_device_info

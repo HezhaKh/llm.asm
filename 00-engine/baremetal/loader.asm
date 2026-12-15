@@ -1,4 +1,12 @@
 %include "efi_header.inc"
+%ifdef X570E_USB
+%ifndef GPU_TARGET_RTX3080
+%error X570E_USB requires TARGET=nvidia-rtx3080
+%endif
+%ifndef QWEN35_ENGINE
+%error X570E_USB requires the qwen35-efi build
+%endif
+%endif
 %define EFI_ERROR 0x8000000000000000
 %define UC_BITS 0x18
 %define WC_BITS 0x80
@@ -427,6 +435,14 @@ load_file:
     mov r14,[file_info+8]
     cmp r14,[r12+8]
     jne .bad_size
+%ifdef X570E_USB
+    ; Both FAT32 files must cover at least the 24-byte GGUF header.
+    cmp r14,24
+    jb .bad_size
+    mov rax,r14
+    shr rax,32
+    jnz .bad_size
+%endif
     mov [r13+8],r14
     mov rdx,r14
     add rdx,4095
@@ -477,6 +493,15 @@ load_file:
     jne .bad_crc
     mov rdi,[r13]
     mov rsi,[r13+8]
+%ifdef X570E_USB
+    cmp dword [r12],'GGUF'
+    jne .not_gguf
+    cmp dword [rdi+4],3
+    jne .bad_magic
+    say k_q35_loaded
+    jmp .log
+.not_gguf:
+%endif
     cmp dword [r12],'ASML'
     jne .elf
     call check_model
@@ -607,7 +632,15 @@ data_page:
     dq PREFERRED_BASE+entry
 align 8,db 0
 manifest:
+%ifdef QWEN35_ENGINE
+%include "build/gguf_manifest.inc"
+%ifdef X570E_USB
+%include "build/x570e/ampere.inc"
+    align 8, db 0
+%endif
+%else
 %include "build/manifest.inc"
+%endif
 %include "data.inc"
 %include "build/ga102_blobs.inc"
 align 512, db 0
