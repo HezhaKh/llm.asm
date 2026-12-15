@@ -32,12 +32,11 @@ x570e-usb:
 test-x570e:
 	python3 tests/test_rtx3080.py
 	python3 tests/test_x570e_snp.py
-	python3 tests/test_x570e_chat.py
 	python3 tests/test_x570e_media.py
 	python3 tests/test_x570e_files.py
 	python3 tests/test_x570e_display.py
-	python3 tests/test_x570e_desktop.py
-	python3 tests/test_x570e_apps.py
+	python3 tests/test_x570e_hud.py
+	python3 tests/test_x570e_stream.py
 	python3 tests/test_x570e_environment.py
 	python3 tests/test_x570e_peripherals.py
 	python3 tests/test_x570e_save.py
@@ -80,7 +79,7 @@ EFI_RELOC_FLAGS := -w-reloc-abs-dword -w-reloc-abs-qword
 build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) build/manifest.inc build/ga102_blobs.inc build/nasm.flags
 	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(TARGET_DEFINES) $(NASMFLAGS) -f bin $< -o $@
 
-qwen35/build/qwen35_bm.bin: qwen35/Makefile qwen35/bm_qwen35_main.asm qwen35/bm_qwen35.ld \
+qwen35/build/qwen35_bm.bin: qwen35/Makefile qwen35/bm_qwen35_main.asm qwen35/bm_llm_ops.inc qwen35/bm_qwen35.ld \
 		../../shared/tokenizer.asm ../../shared/constants.inc \
 		gpu_strings.inc build/.gsp-chip-$(GSP_CHIP) build/nasm.flags \
 		$(wildcard ../kernels/$(KERNEL_DIR)/qwen35-moe/*.asm ../kernels/$(KERNEL_DIR)/qwen35-moe/*.inc)
@@ -610,7 +609,7 @@ $(M5B)/pretok.o: $(M3_SHARED)/pretok.asm $(M3_SHARED)/unicode.inc $(M3_SHARED)/c
 	mkdir -p $(@D)
 	(cd $(M3_SHARED) && nasm -Werror -f elf64 -P $(CURDIR)/m3/bm_syscall.mac pretok.asm -o $(CURDIR)/$@)
 
-$(M5B)/bm_qwen35_main.o: m5/bm_qwen35_main.asm m5/m5_device.asm m3/m3_env.inc $(M5B)/k_externs.inc \
+$(M5B)/bm_qwen35_main.o: m5/bm_qwen35_main.asm m5/m5_device.asm m3/m3_env.inc qwen35/bm_llm_ops.inc $(M5B)/k_externs.inc \
 		$(M3_SHARED)/constants.inc $(M3_DENSE)/nvrm_consts.inc $(M3_DENSE)/qmd_v5_table.inc \
 		$(wildcard $(M5_Q35)/host_*.asm $(M5_Q35)/gguf_*.asm $(M5_Q35)/*.inc)
 	mkdir -p $(@D)
@@ -633,6 +632,18 @@ M5SIM_SYNTH := build/m5sim/synth-qwen35-moe.gguf
 M5SIM_GGUF ?= $(M5SIM_SYNTH)
 $(M5SIM_SYNTH): tests/mk_synth_qwen35.py
 	python3 $< $@
+
+# Native x86-64 Linux. Run all desktop HAL operations on the production
+# M5 graph with a synthetic GGUF and no GPU submissions.
+.PHONY: m5bridge-test
+m5bridge-test: $(M5_OBJS) $(M5SIM_SYNTH) m5/test_bridge.asm hal/llm_ops.inc
+	nasm -Werror -f elf64 m5/test_bridge.asm -o $(M5B)/test_bridge.o
+	$(M3_LD) -static -nostdlib -z noexecstack -o $(M5B)/test_bridge $(M5B)/test_bridge.o $(M5_OBJS)
+	$(M5B)/test_bridge
+	$(M5B)/test_bridge overflow
+	$(M5B)/test_bridge failure
+	@echo "PASS M5 desktop HAL, 64K context, clean exit, startup failure and overflow unwind"
+
 m5sim-test: m5blob tests/m5sim_qemu_test.py
 	python3 tests/m5sim_qemu_test.py
 

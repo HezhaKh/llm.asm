@@ -1,6 +1,7 @@
 """Binary audit of a BM-B image (09-bmb-design 2.3), extending the BM-A nvprobe audit.
 
-usage: bmb_audit.py STEP EFI [--fw 610|570] [--probe] [--engine MANIFEST_DIR] [--x570e [--direct]]
+usage: bmb_audit.py STEP EFI [--fw 610|570] [--probe] [--engine MANIFEST_DIR]
+       [--x570e [--direct --os [--intel [--intel-sha256 SHA256]]]] [--blob BIN ELF ENTRY_SYM]
 
 Re-assembles the image with a NASM symbol map (same bytes, checked), then
 disassembles .text with two disassemblers and checks:
@@ -50,9 +51,11 @@ disassembles .text with two disassemblers and checks:
     consumer pointers and http_handle_chat's engine pointer; indirect jumps in
     m3_enter (blob entry) and m3_gen (blob generate); AllocatePages/FreePages in
     load_one and the M3 blob loader; firmware through net_snp_efi only from
-    net_snp_* (LoadImage/StartImage only in net_snp_load_ipxe, excluded from
-    --direct images along with DisconnectController). Beyond the
-    plain image: gpu_rd32/gpu_wr32 sites and PciIo Mem.Read/Write sites
+    net_snp_* (no external driver loading or DisconnectController in --direct
+    images). --intel permits a single embedded EFI driver loaded from memory.
+    --intel-sha256 additionally pins a reproducible release driver's digest.
+    --os checks the eight model operations and the agent's output callbacks.
+    Beyond the plain image: gpu_rd32/gpu_wr32 sites and PciIo Mem.Read/Write sites
     unchanged; m2_submit gains only eh_submit; fb_page gains only eh_fb_page;
     the embedded blob equals build/m3blob/m3_blob.bin and its code has no
     syscall, int, port I/O or privileged instruction.
@@ -74,6 +77,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from bisect import bisect_right
 from collections import Counter
 from pathlib import Path
 
@@ -85,6 +89,16 @@ probe = "--probe" in sys.argv
 x570e = "--x570e" in sys.argv
 profile = ["-DX570E"] if x570e else []
 direct = x570e and "--direct" in sys.argv
+os_session = "--os" in sys.argv
+intel = "--intel" in sys.argv
+intel_sha = None
+if "--intel-sha256" in sys.argv:
+    idx = sys.argv.index("--intel-sha256") + 1
+    if not intel or idx >= len(sys.argv) or not re.fullmatch(r"[a-fA-F0-9]{64}", sys.argv[idx]):
+        sys.exit("--intel-sha256 requires --intel and a 64-digit hexadecimal SHA256")
+    intel_sha = sys.argv[idx].lower()
+if (os_session or intel) and not (direct and "--engine" in sys.argv and step == 9):
+    sys.exit("--os and --intel require the X570-E S9 engine with --direct")
 if direct:
     profile.append("-DX570E_DIRECT")
 # --engine DIR: an M3/M5 image (bmb.asm -DBMB_ENGINE, gb20x_m3_bmb.inc); DIR holds
@@ -98,6 +112,12 @@ else:
 m5_def = ["-DBM_M5"] if blob_entry == "bm_qwen35_entry" else []
 serve_s = [f"-DM3_SERVE_S={sys.argv[sys.argv.index('--serve-s') + 1]}"] if "--serve-s" in sys.argv else []
 engine = ["-DBMB_ENGINE", *m5_def, f"-I{Path(sys.argv[sys.argv.index('--engine') + 1]).resolve()}/", *serve_s] if "--engine" in sys.argv else []
+if x570e and engine and not (os_session and m5_def):
+    sys.exit("The X570-E engine requires --direct --os and the BM_M5 blob")
+if os_session:
+    engine.append("-DX570E_OS")
+if intel:
+    engine.append("-DX570E_INTEL")
 root = Path(__file__).resolve().parent.parent
 fails = []
 
@@ -135,15 +155,11 @@ def assemble(tmp, defs):
 
 def make_func_of(addr):
     funcs = sorted((v, k) for k, v in addr.items() if "." not in k and addr["efi_call"] <= v < addr["reloc_page"])
+    starts = [v for v, k in funcs]
 
     def func_of(a):
-        best = None
-        for v, k in funcs:
-            if v <= a:
-                best = k
-            else:
-                break
-        return best
+        i = bisect_right(starts, a)
+        return funcs[i - 1][1] if i else None
     return func_of
 
 
@@ -192,7 +208,7 @@ ins = disasm(efi)
 print(f"{len(ins)} instructions in .text")
 code = [(a, t) for a, t in ins if a < addr["reloc_page"]]
 
-pio = re.compile(r"^(in|out|insb|insw|insd|outsb|outsw|outsd)\b")
+pio = re.compile(r"^(?:(?:rep|repe|repne|repz|repnz|o16|a32|data16|addr32) )*(in|out|insb|insw|insd|outsb|outsw|outsd)\b")
 priv = re.compile(r"^(cli|sti|hlt|wrmsr|rdmsr|int|int3|into|lgdt|lidt|lldt|ltr|invlpg|wbinvd|invd|clts|sysret|iretq?|swapgs|"
                   r"xsetbv|rdpmc|wrfsbase|wrgsbase)\b|^mov (cr|dr)[0-9]")
 # Data (tables, strings) shares .text; only flag instructions that execution can reach: anything
@@ -261,6 +277,96 @@ def audit_vm_dispatch():
     return (hex(code[-1][0]), "jmp r9") if code else None
 
 
+model_ops = ("reset", "encode", "decode_piece", "prefill", "greedy_head", "decode_step", "commit_last", "get_info")
+
+
+def audit_os_dispatch():
+    """Check each model thunk and output callback before accounting for those indirect sites."""
+    jumps = set()
+    targets = {int(m[1], 16) for _, t in reach if (m := re.match(r"(?:call|j\w+|loop\w*) 0x([0-9a-f]+)$", t))}
+    for i, op in enumerate(model_ops):
+        fn = "llm_hal_" + op
+        end = addr[fn + (".ret" if i in (0, 3, 6, 7) else ".zero")]
+        body = [(a, t) for a, t in reach if addr[fn] <= a < end]
+        w = [t for _, t in body]
+        if (len(w) == 4 and w[0].startswith("mov rax, qword ptr [rip ")
+                and ptr(w[0]) == addr["llm_ops_table"] + 8 * i
+                and w[1:] == ["test rax, rax", f"je 0x{end:x}", "jmp rax"]
+                and not any(addr[fn] < target < end for target in targets)):
+            jumps.add((hex(body[-1][0]), "jmp rax"))
+    check(len(jumps) == len(model_ops) and jumps <= set(ijmp),
+          "X570-E OS: eight null-checked HAL jumps, each restricted to its own model operation")
+    env = [(112, "llm_ops_table"), (104, "q35_hud_metrics"), (120, "x570e_os_run"), (128, "net_poll_rx_only")]
+    if "x570e_upload" in addr:
+        env.append((136, "x570e_upload"))
+    init = [t for a, t in reach if func_of(a) == "m3_run" and t]
+    check(all(sum(rip_arg(prev, "lea rax,", name) and t == f"mov qword ptr [rdi + {slot:#x}], rax"
+                  for prev, t in zip(init, init[1:])) == 1 for slot, name in env),
+          "X570-E OS: M5 environment points at the HAL table, metrics, local OS and host callbacks")
+
+    refs = [(func_of(a), t.split(" #")[0]) for a, t in reach if ptr(t) == addr["ag_out_cb"]]
+    callbacks = {(a, t) for a, t in ind if ptr(t) == addr["ag_out_cb"]}
+    check(Counter(func_of(int(a, 16)) for a, t in callbacks) == {"ag_flush_tag": 1, "ag_stream_feed": 3}
+          and len(refs) == 7
+          and any(f == "agent_run_steps" and re.fullmatch(r"mov qword ptr \[rip [^]]+\], rdx", t) for f, t in refs)
+          and sorted(f for f, t in refs if re.fullmatch(r"cmp qword ptr \[rip [^]]+\], rax", t))
+          == ["agent_exec_tool", "x570e_log_tool"],
+          "X570-E OS: only agent_run_steps installs the output callback, used at four stream sites")
+    callers = [(func_of(a), [v for _, v in reach[i-4:i]]) for i, (a, t) in enumerate(reach)
+               if re.fullmatch(rf"(?:call|j\w+) 0x{addr['agent_run_steps']:x}", t)]
+    local = next((w for f, w in callers if f == "agent_run_tui_turn"), [])
+    http = next((w for f, w in callers if f == "agent_http_generate"), [])
+    setters = [reach[i-1][1] for i, (a, t) in enumerate(reach)
+               if func_of(a) == "http_handle_chat" and t.startswith("mov qword ptr [r12 + 0x18],")]
+    check(len(callers) == 2 and len(local) == 4 and rip_arg(local[0], "lea rdx,", "agent_tui_out_cb")
+          and local[1:] == ["xor ecx, ecx", "mov r8d, r14d", "xor r9d, r9d"]
+          and http == ["mov rdx, qword ptr [rax + 0x18]", "mov rcx, qword ptr [rax + 0x20]",
+                       "mov r8d, dword ptr [rsp + 0x10]", "mov r9d, 0x1"]
+          and len(setters) == 2 and rip_arg(setters[0], "lea rax,", "http_sse_token_cb")
+          and rip_arg(setters[1], "lea rax,", "http_buf_token_cb"),
+          "X570-E OS: agent output is the TUI or one of the two HTTP token callbacks")
+    if "x570e_upload" in addr:
+        stream = [(a, t) for a, t in reach if func_of(a) == "x570e_upload" and t]
+        upload = [(hex(a), t) for a, t in stream if t == "call r15"]
+        copy = [t for a, t in stream if a >= addr["x570e_upload.copy"]]
+        check(len(upload) == 1 and [t for _, t in stream if re.search(r"\br15[bdw]?\b", t)] ==
+              ["push r15", "mov r15, rcx", "call r15", "pop r15"]
+              and copy[:4] == ["mov rdi, r12", "add r12, rdx", f"jb 0x{addr['x570e_upload.fail']:x}", "call r15"]
+              and not any(addr["x570e_upload.copy"] < target <= int(upload[0][0], 16) for target in targets),
+              "X570-E OS: streamed upload uses only the M5-supplied callback after a destination overflow check")
+        callbacks.update(upload)
+    return jumps, callbacks
+
+
+def audit_m5_bindings(btxt):
+    """Verify the other end of the OS/model interface in the ELF that repacks to the embedded M5."""
+    def normalize(t):
+        t = t.lower().replace("qword ptr ", "").replace(" ", "")
+        t = re.sub(r"\[rip[+-]0x[0-9a-f]+\]#(?:0x)?[0-9a-f]+<([^>]+)>$", r"[\1]", t)
+        return re.sub(r"^(call|je)(?:0x)?[0-9a-f]+<([^>]+)>$", r"\1 \2", t)
+
+    reg = [normalize(t) for f, _, t in btxt if f == "bm_register_llm_ops" and t]
+    expected = ["movrax,[env]", "movrbx,[rax+0x70]", "testrbx,rbx", "je bm_register_llm_ops.skip_ops"]
+    for i, op in enumerate(model_ops):
+        dest = f"rbx+{8*i:#x}" if i else "rbx"
+        expected += [f"learcx,[bm_llm_{op}]", f"mov[{dest}],rcx"]
+    expected += ["poprbx", "ret"]
+    check(reg[-len(expected):] == expected, "X570-E OS: M5 installs all eight matching HAL targets in slot order")
+    entry = [normalize(t) for f, _, t in btxt if f == blob_entry and t]
+    call = entry.index("call[rax+0x78]") if "call[rax+0x78]" in entry else -1
+    check(blob_entry == "bm_qwen35_entry" and call >= 3 and entry.count("call[rax+0x78]") == 1
+          and entry[call-3:call] == ["call bm_register_llm_ops", "movrax,[env]", "andrsp,0xfffffffffffffff0"],
+          "X570-E OS: M5 registers the model operations before entering the local OS")
+    if "x570e_upload" in addr:
+        init = [normalize(t) for f, _, t in btxt if f == "device_init" and t]
+        call = init.index("callr8") if "callr8" in init else -1
+        check(call >= 11 and init.count("callr8") == 1 and init[call-11:call] ==
+              ["movr8,[env]", "movr8,[r8+0x88]", "testr8,r8", "je device_init.resident", "movrdi,rax",
+               "movrsi,[data_base]", "subrsi,[file_base]", "movrdx,[data_bytes]", "learcx,[stream_to_gpu]",
+               "movrbx,rsp", "andrsp,0xfffffffffffffff0"],
+              "X570-E OS: M5 device_init supplies stream_to_gpu to the host upload slot")
+
+
 if engine:
     def ptr(t):
         m = re.search(r"# 0x([0-9a-f]+)$", t)
@@ -273,6 +379,10 @@ if engine:
         vm_jump = audit_vm_dispatch()
         check(ijmp.count(vm_jump) == 1, "X570-E: exactly one bounded Tiny C indirect jump")
         ijmp = [site for site in ijmp if site != vm_jump]
+    if os_session:
+        hal_jumps, ag_calls = audit_os_dispatch()
+        ijmp = [site for site in ijmp if site not in hal_jumps]
+        ind = [site for site in ind if site not in ag_calls]
     gen = addr["m3_env"] + 96                       # m3/m3_env.inc M3E_GENERATE
     ok_call = lambda f, t: ((f in ("efi_call", "net_snp_efi", "eh_guard") and t == "call rax")
                             or ptr(t) in (addr["tcpc_place"], addr["tcpc_consumer"], addr["tcpc_skip"])
@@ -326,7 +436,7 @@ def efi_sites(reach, addr, func_of, trace=False):
 
 
 def audit_chat_actions():
-    """The keyboard dispatcher can issue commands. Model actions must ask first."""
+    """Only the local desktop may run physical tools. Read, save and web calls require confirmation."""
     branches = [(i, a, m[1], int(m[2], 16)) for i, (a, t) in enumerate(reach)
                 if (m := re.match(r"(call|j\w+|loop\w*) 0x([0-9a-f]+)$", t))]
 
@@ -338,31 +448,170 @@ def audit_chat_actions():
         check(not bypass, f"X570-E: no branches into the middle of {name} {bypass}")
         return [(func_of(a), op, i) for i, a, op, target in branches if target == start]
 
-    for name, prompt, width in (("save_text", "act_create", 6), ("act_fetch", "act_http", 5)):
+    calls = callers("x570e_exec_tool")
+    w = [t for _, t in reach[calls[0][2]-3:calls[0][2]]] if len(calls) == 1 else []
+    check(len(w) == 3 and calls[0][:2] == ("agent_exec_tool", "call")
+          and rip_arg(w[0], "lea rax,", "agent_tui_out_cb")
+          and w[1].startswith("cmp qword ptr [rip ") and "], rax #" in w[1] and ptr(w[1]) == addr["ag_out_cb"]
+          and w[2] == f"jne 0x{addr['agent_exec_tool.unknown']:x}"
+          and not any(reach[calls[0][2]-3][0] < target <= reach[calls[0][2]][0] for _, _, _, target in branches),
+          "X570-E OS: only local display requests may dispatch hardware, file or web tools")
+    symbols = {v: k for k, v in addr.items()}
+    confirm = function_body("tool_confirm", symbols)
+    check(confirm[:17] == ["push rbx", "mov rbx, rsi", "cmp byte ptr [rbx], 0x0", "je no",
+                          "lods al, byte ptr ds:[rsi]", "test al, al", "je show", "cmp al, 0x20", "jb no",
+                          "cmp al, 0x7e", "jbe scan", "jmp no", "call wm_chat_puts", "mov rdi, rbx",
+                          "call wm_chat_puts", "lea rdi, [tool_ask]", "call wm_chat_puts"]
+          and confirm[17:22] == ["mov qword ptr [hud_deadline], 0x0", "call hud_present",
+                                 "call try_read_key_dual", "test eax, eax", "jne drain"]
+          and confirm[23:] == ["call m3_wd", "mov edi, 0x14", "call stall_ms", "call try_read_key_dual",
+                              "test eax, eax", "je wait", "or al, 0x20", "cmp al, 0x79", "sete al",
+                              "movzx eax, al", "pop rbx", "ret", "xor eax, eax", "pop rbx", "ret"]
+          and confirm[22].startswith("mov edi, "),
+          "X570-E OS: confirmation shows the printable target and accepts only a local Y or y key")
+    for name, prompt, args in (("save_text", "tool_save_q", ("ag_arg_name", "ag_arg_code")),
+                               ("files_read", "tool_read_q", ("ag_arg_val",)),
+                               ("web_fetch", "tool_http_q", ("ag_arg_val",))):
         calls = callers(name)
-        check(sorted((f, op) for f, op, _ in calls) == [("act_try", "call"), ("chat_dispatch", "call")],
-              f"X570-E: only keyboard commands and local chat actions can call {name}")
-        w = next(([t for _, t in reach[i - width:i]] for f, _, i in calls if f == "act_try"), [])
-        check(len(w) == width and rip_arg(w[0], "lea rdi,", prompt)
-              and w[1:4] == [f"call 0x{addr['act_confirm']:x}", "test eax, eax", f"je 0x{addr['act_try.declined']:x}"]
-              and rip_arg(w[4], "mov rdi, qword ptr", "act_argument")
-              and (width == 5 or rip_arg(w[5], "mov rsi, qword ptr", "act_body")),
-              f"X570-E: a model request for {name} must pass act_confirm first")
-    if direct:
-        calls = callers("web_fetch")
-        check([(f, op) for f, op, _ in calls] == [("act_fetch", "call")],
-              "X570-E: only act_fetch can invoke the web client")
-        web = [t for a, t in reach if addr["web_fetch"] <= a < addr["web_drop"] and t]
-        url = f"call 0x{addr['web_url']:x}"
-        use = f"call 0x{addr['tcpc_connect']:x}"
-        start = web.index(url) if url in web else -1
-        end = web.index(use) if use in web else -1
-        check(0 <= start < end and web.count(use) == 1
-              and web[start:start+7] == [url, "test eax, eax", f"je 0x{addr['web_fetch.out']:x}", "mov edi, eax",
-                                          f"call 0x{addr['web_public_ip']:x}", "test eax, eax",
-                                          f"je 0x{addr['web_fetch.blocked']:x}"]
-              and web[end-2] == "mov esi, 0x50" and rip_arg(web[end-1], "lea rdx,", "web_consume"),
-              "X570-E: web_fetch checks the URL and public address before connecting on HTTP port 80")
+        if name == "web_fetch":
+            probe = function_body("wm_net_probe", symbols)
+            check([(f, op) for f, op, _ in callers("wm_net_probe")] == [("os_main_run", "call")]
+                  and [(f, op) for f, op, _ in calls if f == "wm_net_probe"] == [("wm_net_probe", "call")]
+                  and img.startswith(b"/net test\0", addr["wm_test_cmd"] - BASE)
+                  and img.startswith(b"http://example.com/\0", addr["wm_test_url"] - BASE)
+                  and probe[:15] == ["lea rdi, [agent_input_buf]", "lea rsi, [wm_test_cmd]", "call tc_streq",
+                                     "test eax, eax", "je out", "call wm_ethernet_init", "test eax, eax",
+                                     "je show", "lea rdi, [tool_http_q]", "lea rsi, [wm_test_url]",
+                                     "call tool_confirm", "test eax, eax", "je cancel", "lea rdi, [wm_test_url]",
+                                     "call web_fetch"],
+                  "X570-E OS: public connectivity test requires local command and Y for the fixed URL")
+            calls = [x for x in calls if x[0] != "wm_net_probe"]
+        ok = len(calls) == 1 and calls[0][:2] == ("x570e_exec_tool", "call")
+        if ok:
+            end = calls[0][2]
+            start = end - 5 - len(args)
+            w = [t for _, t in reach[start:end]]
+            ok = (rip_arg(w[0], "lea rdi,", prompt) and rip_arg(w[1], "lea rsi,", args[0])
+                  and w[2:5] == [f"call 0x{addr['tool_confirm']:x}", "test eax, eax",
+                                 f"je 0x{addr['x570e_exec_tool.cancel']:x}"]
+                  and all(rip_arg(ins, op, arg) for ins, op, arg in zip(w[5:], ("lea rdi,", "lea rsi,"), args))
+                  and not any(reach[start][0] < target <= reach[end][0] for _, _, _, target in branches))
+        check(ok, f"X570-E OS: local tool confirmation required before {name}")
+
+    lan = function_body("wm_lan_command", symbols)
+    writes = [(func_of(a), t.split("], ")[-1].split(" #")[0]) for a, t in reach
+              if ptr(t) == addr["wm_lan"] and not t.startswith("cmp byte ptr [rip ")]
+    check([(f, op) for f, op, _ in callers("wm_lan_command")] == [("os_main_run", "call")]
+          and addr["wm_lan"] - BASE >= len(img)
+          and writes == [("wm_ethernet_init", "0x0"), ("wm_lan_command", "0x1"), ("wm_lan_command", "0x0")]
+          and all(img.startswith(cmd, addr[sym] - BASE) for sym, cmd in
+                  (("wm_lan_on", b"/lan on\0"), ("wm_lan_off", b"/lan off\0")))
+          and lan[:20] == ["lea rdi, [agent_input_buf]", "lea rsi, [wm_lan_off]", "call tc_streq", "test eax, eax",
+                           "jne disable", "lea rdi, [agent_input_buf]", "lea rsi, [wm_lan_on]", "call tc_streq",
+                           "test eax, eax", "je out", "call wm_ethernet_init", "test eax, eax", "je report",
+                           "cmp byte ptr [wm_lan], 0x0", "jne report", "call http_init_token",
+                           "cmp byte ptr [http_token], 0x0", "je no_token", "call net_tcp_init", "mov byte ptr [wm_lan], 0x1"]
+          and lan[23:25] == ["mov byte ptr [wm_lan], 0x0", "mov byte ptr [http_token], 0x0"],
+          "X570-E OS: LAN server starts off and requires a local /lan on command and a nonempty token")
+    check([(f, op) for f, op, _ in callers("net_tcp_dispatch_http")] == [("net_poll", "call")]
+          and function_body("net_tcp_rx", symbols)[9:12] == ["je tcpc_rx", "cmp byte ptr [wm_lan], 0x0", "je ret"]
+          and function_body("net_poll", symbols)[8:15] ==
+          ["call net_poll_rx_only", "cmp byte ptr [wm_lan], 0x0", "je done", "call net_tcp_tick",
+           "cmp byte ptr [net_in_infer], 0x0", "jne done", "call net_tcp_dispatch_http"],
+          "X570-E OS: both inbound TCP and HTTP dispatch require an enabled LAN server")
+
+    web = [t for a, t in reach if addr["web_fetch"] <= a < addr["web_drop"] and t]
+    url = f"call 0x{addr['web_url']:x}"
+    use = f"call 0x{addr['tcpc_connect']:x}"
+    start = web.index(url) if url in web else -1
+    end = web.index(use) if use in web else -1
+    check(0 <= start < end and web.count(use) == 1
+          and web[start:start+7] == [url, "test eax, eax", f"je 0x{addr['web_fetch.out']:x}", "mov edi, eax",
+                                      f"call 0x{addr['web_public_ip']:x}", "test eax, eax",
+                                      f"je 0x{addr['web_fetch.blocked']:x}"]
+          and web[end-2] == "mov esi, 0x50" and rip_arg(web[end-1], "lea rdx,", "web_consume"),
+          "X570-E: web_fetch checks the URL and public address before connecting on HTTP port 80")
+
+
+def function_body(fn, names):
+    # Resolve image-relative addresses back to named operands. Ignore empty
+    # continuation lines from objdump's wrapping of long instructions.
+    start = addr[fn]
+    stop = min(a for k, a in addr.items() if "." not in k and a > start)
+    code = []
+    for a, t in reach:
+        if not start <= a < stop or not t:
+            continue
+        branch = re.match(r"(call|j\w+|loop\w*) 0x([0-9a-f]+)$", t)
+        if branch:
+            target = names.get(int(branch[2], 16), "?")
+            t = branch[1] + " " + target.removeprefix(fn + ".")
+        elif ptr(t) in names:
+            t = re.sub(r"\[rip \+ 0x[0-9a-f]+\]", "[" + names[ptr(t)] + "]", t.split(" #")[0])
+        code.append(t)
+    return code
+
+
+def audit_intel_driver(ns):
+    """Check the embedded AMD64 EFI driver, its selected NIC and its one restricted load path."""
+    driver = Path(sys.argv[sys.argv.index("--engine") + 1]) / "intel.efidrv"
+    data = driver.read_bytes()
+    lo, hi = addr["eth_intel_driver"] - BASE, addr["eth_intel_driver_end"] - BASE
+    pe = int.from_bytes(data[60:64], "little")
+    digest = hashlib.sha256(data).hexdigest()
+    if intel_sha:
+        check(digest == intel_sha, "X570-E: Intel driver matches the pinned release digest")
+    check(data.startswith(b"MZ") and data[pe:pe+6] == b"PE\0\0d\x86"
+          and data[pe+24:pe+26] == b"\x0b\x02" and data[pe+92:pe+94] == b"\x0b\x00"
+          and lo >= addr["reloc_page"] - BASE and img[lo:hi] == data and img.count(data) == 1,
+          f"X570-E: one embedded x64 EFI Boot Services driver matches {driver}, SHA256 {digest}")
+    instructions = disasm(driver)
+    bad = [(hex(a), t) for a, t in instructions if pio.match(t) or priv.match(t)
+           or re.match(r"^(syscall|sysenter)\b", t)]
+    check(instructions and not bad, f"X570-E: no port I/O or privileged instructions in Intel driver {bad[:4]}")
+
+    fn = "net_snp_load_intel"
+    calls = [(f, t) for _, f, t in ns if t in ("BootServices+200", "BootServices+208", "BootServices+224")]
+    connects = [f for _, f, t in ns if t == "BootServices+264"]
+    check(calls == [(fn, f"BootServices+{n}") for n in (200, 208, 224)]
+          and sorted(connects) == ["net_snp_connect_fw", fn] and "net_snp_load_ipxe" not in addr,
+          "X570-E: only the embedded NIC loader may load, start and unload a driver, no disconnects")
+    names = {a: k for k, a in addr.items() if k.startswith(("net_snp_", "eth_intel_", "ns_"))}
+    names[addr["net_snp_ipxe"] + 8] = "driver_end"
+    code = function_body(fn, names)
+
+    def ns_boot(n):
+        return ("mov rax, qword ptr [net_snp_bs]", f"mov rax, qword ptr [rax + {n:#x}]", "call net_snp_efi")
+
+    def has(*sequence):
+        return any(code[i:i + len(sequence)] == list(sequence) for i, t in enumerate(code) if t == sequence[0])
+
+    check(has("mov rax, qword ptr [net_snp_buf]", "mov r12, qword ptr [rax+rbx*8]", "mov rdi, r12",
+              "call net_snp_pci_id", "cmp eax, 0x15398086", "je intel", "test r13d, r13d", "jne next",
+              "cmp eax, 0x100e8086", "je intel", "cmp eax, 0x10d38086", "je intel", "inc rbx", "jmp pci")
+          and has("mov rdi, qword ptr [net_snp_buf]", *ns_boot(72), "cmp byte ptr [eth_intel_started], 0x1",
+                  "je connect") and sum(t.startswith("mov r12, ") for t in code) == 1,
+          "X570-E: embedded driver binding restricted to I211-AT and QEMU e1000/e1000e PCI identities")
+    status = ("mov qword ptr [eth_intel_status], rax", "test rax, rax")
+    check(has("mov qword ptr [net_snp_ipxe], 0x0", "xor edi, edi", "mov rsi, qword ptr [net_snp_image]",
+              "lea rdx, [net_snp_path]", "lea rcx, [eth_intel_driver]", f"mov r8d, {len(data):#x}",
+              "lea r9, [net_snp_ipxe]", *ns_boot(200), *status, "jne load_error",
+              "mov rdi, qword ptr [net_snp_ipxe]", "test rdi, rdi", "je ret",
+              "mov byte ptr [eth_intel_stage], 0x4", "xor esi, esi", "xor edx, edx", *ns_boot(208),
+              *status, "jne clear", "mov byte ptr [eth_intel_started], 0x1",
+              "mov byte ptr [eth_intel_stage], 0x5", "mov qword ptr [driver_end], 0x0",
+              "mov rdi, r12", "lea rsi, [net_snp_ipxe]", "xor edx, edx", "xor ecx, ecx", *ns_boot(264),
+              *status, "jne ret", "mov byte ptr [eth_intel_stage], 0x6", "jmp ret",
+              "movabs rdx, 0x800000000000001a", "cmp rax, rdx", "jne clear", "mov rdi, qword ptr [net_snp_ipxe]",
+              "test rdi, rdi", "je clear", *ns_boot(224), "mov qword ptr [net_snp_ipxe], 0x0"),
+          "X570-E: start only a successfully loaded in-memory image, unload a rejected handle on security violation")
+    start, end = addr[fn], addr[fn + ".ret"]
+    branches = [(a, int(m[1], 16)) for a, t in reach if (m := re.match(r"(?:call|j\w+) 0x([0-9a-f]+)$", t))]
+    entries = Counter(target for a, target in branches if addr[fn + ".intel"] <= target < end)
+    check(not any(start < target <= end and not start <= a <= end for a, target in branches)
+          and entries == {addr[fn + "." + name]: n for name, n in
+                          (("intel", 3), ("connect", 1), ("append", 1), ("node", 1), ("load_error", 1), ("clear", 3))},
+          "X570-E: no branch into the middle of the Intel load or security checks")
 
 
 def audit_save_text():
@@ -372,25 +621,11 @@ def audit_save_text():
                 "SaveFile+80", "SaveFile+16", "SaveRoot+16"]
     check(ops == [("save_text", t) for t in expected], f"X570-E: document firmware calls {ops}")
 
-    # Resolve image-relative addresses back to named operands. Ignore empty
-    # continuation lines from objdump's wrapping of long instructions.
     names = {a: k for k, a in addr.items() if k.startswith("save_") or k in
              ("sfs", "loaded_image", "files_sfs", "files_usb_node", "files_get_usb", "efi_call", "file_info_guid")}
     names.update({addr["save_info"] + 8: "size", addr["save_info"] + 72: "attributes",
                   addr["save_info"] + 80: "filename", addr["save_path"] + 2: "basename"})
-    start = addr["save_text"]
-    stop = min(a for k, a in addr.items() if "." not in k and a > start)
-    code = []
-    for a, t in reach:
-        if not start <= a < stop or not t:
-            continue
-        branch = re.match(r"(call|j\w+|loop\w*) 0x([0-9a-f]+)$", t)
-        if branch:
-            target = names.get(int(branch[2], 16), "?")
-            t = branch[1] + " " + target.removeprefix("save_text.")
-        elif ptr(t) in names:
-            t = re.sub(r"\[rip \+ 0x[0-9a-f]+\]", "[" + names[ptr(t)] + "]", t.split(" #")[0])
-        code.append(t)
+    code = function_body("save_text", names)
 
     def has(*sequence):
         return any(code[i:i + len(sequence)] == list(sequence) for i, t in enumerate(code) if t == sequence[0])
@@ -743,14 +978,21 @@ log = step >= 7 and not probe
 check(log == (b"B8 LOG: console unused" in img), "RAM log marker in the image iff plain S7+")
 
 
-def calls_in(fname):
+def call_graph():
     targets = {v: k for k, v in addr.items() if "." not in k}
-    out = set()
+    out = {}
     for a, t in reach:
         m = re.match(r"(call|jmp) 0x([0-9a-f]+)\b", t)
-        if m and func_of(a) == fname and int(m[2], 16) in targets and func_of(int(m[2], 16)) != fname:
-            out.add(targets[int(m[2], 16)])
+        if m and int(m[2], 16) in targets and func_of(int(m[2], 16)) != func_of(a):
+            out.setdefault(func_of(a), set()).add(targets[int(m[2], 16)])
     return out
+
+
+callees = call_graph()
+
+
+def calls_in(fname):
+    return callees.get(fname, set())
 
 
 def before_call(fname, callee, n=6):
@@ -1042,6 +1284,8 @@ if engine:
     ok_ns = {"BootServices": {72, 152, 184, 200, 208, 248, 264, 272, 312}, "SNP": {8, 16, 24, 40, 48, 88, 96, 104}}
     if direct:
         ok_ns["BootServices"] -= {200, 208, 272}
+        if intel:
+            ok_ns["BootServices"] |= {200, 208, 224}
     # The NIC's own PciIo (a HandleProtocol result, not [pci_io]): Pci.Read and GetLocation in net_snp_pci_id.
     nic_pci = {("net_snp_pci_id", "?+48"), ("net_snp_pci_id", "?+112")}
     snp_funcs = set(re.findall(r"^([A-Za-z_]\w*):", (root / "drivers/net_snp/snp.inc").read_text(), re.M))
@@ -1050,7 +1294,9 @@ if engine:
     check(ns and not bad_ns, f"engine: net_snp_efi only from drivers/net_snp/snp.inc, BootServices/SNP slots in its "
           f"allow-list, NIC PciIo Pci.Read/GetLocation only in net_snp_pci_id {bad_ns}")
     li = sorted({x[1] for x in ns if x[2] in ("BootServices+200", "BootServices+208")})
-    if direct:
+    if intel:
+        audit_intel_driver(ns)
+    elif direct:
         connect = [f for _, f, t in ns if t == "BootServices+264"]
         check(not li and "net_snp_load_ipxe" not in addr and connect == ["net_snp_connect_fw"],
               "X570-E: only net_snp_connect_fw can bind a NIC, without loading an external driver")
@@ -1104,5 +1350,7 @@ if engine:
     check(any(f == blob_entry for f, _, _ in btxt) and not bbad,
           f"engine: blob code ({blob_entry}, {len(btxt)} instructions) has no syscall, int, port I/O "
           f"or privileged instruction {bbad[:4]}")
+    if os_session:
+        audit_m5_bindings(btxt)
 print(f"{'PASS' if not fails else 'FAIL'}: S{step} fw {fw}{' probe' if probe else ''}, {len(fails)} failures")
 sys.exit(1 if fails else 0)

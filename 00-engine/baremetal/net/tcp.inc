@@ -378,8 +378,11 @@ net_tcp_rx:
 %ifdef NET_TCP_CLIENT
     TCPC_HOOK                           ; net/tcp_client.inc: the client's peer
 %endif
-%ifndef X570E_DIRECT
-    ; The direct desktop accepts only replies through TCPC_HOOK above.
+%ifdef X570E_OS
+    cmp byte [wm_lan],0
+    je .ret
+%endif
+%ifndef NET_CLIENT_ONLY
     ; Verify TCP pseudo-header checksum == 0
     push rbx
     push rbp

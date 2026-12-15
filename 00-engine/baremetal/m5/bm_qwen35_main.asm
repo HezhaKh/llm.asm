@@ -19,8 +19,8 @@
 ;      printing Prompt token IDs, Output text, Gen token IDs and decode ms.
 ;   3. Runs short throughput self-bench (pp512 + tg128 via eh_tsc_ms),
 ;      printing "M5 BENCH: pp512 ... tok/s, tg128 ... tok/s".
-;   4. Clears state and registers bm_qwen35_generate in env[M3E_GENERATE] for
-;      /v1/chat/completions (non-stream + SSE streaming).
+;   4. Clears state and runs the desktop through the shared Qwen llm_ops,
+;      or exposes bm_qwen35_generate to the standalone HTTP image.
 ; ============================================================================
 
 bits 64
@@ -37,6 +37,9 @@ default rel
 %define HTTP_MAX_CAP        4096
 %define M5_TEXT_CAP         262144
 %define M5_CONTEXT          16384
+%define M5_OS_CONTEXT       65536
+%define M5_Q8_CONTEXT       262144
+%define M5_Q8_FILE_BYTES    36903139968
 %define M5_THINK_LOW        256
 %define M5_THINK_HIGH       2048
 %define SYS_getrandom       318
@@ -158,9 +161,21 @@ bm_qwen35_entry:
     enter_blob
     fninit
     mov [rel env],rdi
-    lea rax,[rel bm_qwen35_generate]
-    mov [rdi+M3E_GENERATE],rax
+    mov qword [rdi+M3E_GENERATE],0
     mov qword [rel sink_cb],0
+    ; sys_clock_ns uses the HAL's calibrated invariant TSC. Don't divide by
+    ; zero or dereference missing OS buffers if the caller is incomplete.
+    cmp qword [rdi+M3E_TSC_MS],0
+    je .bad_env
+    mov qword [rel max_seq],M5_CONTEXT
+    cmp qword [rdi+M3E_OS_RUN],0
+    je .configured
+    cmp qword [rdi+M3E_HUD_METRICS],0
+    je .bad_env
+    cmp qword [rdi+M3E_LLM_OPS],0
+    je .bad_env
+    mov qword [rel max_seq],M5_OS_CONTEXT    ; graph_init checks the streamed Q8 profile
+.configured:
 
     mov edi,2
     lea rsi,[rel k_banner]
@@ -170,7 +185,6 @@ bm_qwen35_entry:
     mov byte [rel use_imma],1
     mov byte [rel kv_half],1
     mov dword [rel device],0
-    mov qword [rel max_seq],M5_CONTEXT
     mov qword [rel gen_count],SELFTEST_N
     mov byte [rel no_think],1
     mov byte [rel raw_mode],0
@@ -209,6 +223,31 @@ bm_qwen35_entry:
     call m5_benchmark
     call m5_clear_state
 
+    mov rax,[rel env]
+    cmp qword [rax+M3E_OS_RUN],0
+    je .standalone
+    ; Keep the outer eh_guard and exit_rsp live for the entire desktop.
+    ; Never expose a second enter_blob path that would replace exit_rsp.
+    call bm_extract_gguf_meta
+    call bm_lookup_tool_tokens
+    call bm_register_llm_ops
+    mov rax,[rel env]
+    and rsp,-16
+    call [rax+M3E_OS_RUN]
+    mov rsp,[rel exit_rsp]
+    test eax,eax
+    jz .os_failed
+    xor eax,eax
+    jmp blob_out
+.os_failed:
+    mov rax,-5                         ; firmware keyboard or HUD unavailable
+    jmp blob_out
+.bad_env:
+    mov rax,-22
+    jmp blob_out
+.standalone:
+    lea rcx,[rel bm_qwen35_generate]
+    mov [rax+M3E_GENERATE],rcx
     xor eax,eax
 blob_out:
     mov qword [rel sink_cb],0
@@ -1236,9 +1275,55 @@ log_dec:
 %include "gguf_qwen35.asm"
 %include "m5_device.asm"
 %include "host_graph.asm"
+
+; Called only by graph_init, before computing the FP16 K and V extents.
+; Firmware installs the uploader for the pinned Qwen3.5-35B-A3B-Q8_0
+; image. Preserve the desktop and HTTP defaults for all other inputs.
+; The validated profile uses 10 full attention layers, each with 256 MiB
+; per cache. The largest element index is 262144*2*256-1 (fits u32).
+m5_stream_context:
+    mov rcx,[rel env]
+    cmp qword [rcx+M3E_OS_RUN],0
+    je .done
+    cmp qword [rcx+M3E_UPLOAD],0
+    je .done
+    mov rax,M5_Q8_FILE_BYTES
+    cmp [rcx+M3E_GGUF_SIZE],rax
+    jne .done
+    cmp byte [kv_half],1
+    jne bad_shape
+    cmp qword [recurrent_flags],0
+    jne bad_shape
+    PARAM temp,'context_length'
+    RANGE temp,M5_Q8_CONTEXT,M5_Q8_CONTEXT
+    RANGE nlayer,40,40
+    RANGE interval,4,4
+    RANGE dim,2048,2048
+    RANGE nhead,16,16
+    RANGE nkv,2,2
+    RANGE hdim,256,256
+    RANGE rope_dim,64,64
+    RANGE hkey,16,16
+    RANGE hvalue,32,32
+    RANGE experts,256,256
+    RANGE topk,8,8
+    RANGE ffwidth,512,512
+    RANGE sharedwidth,512,512
+    mov qword [max_seq],M5_Q8_CONTEXT
+.done:
+    ret
+
 %include "host_tokenizer.asm"
 %if M5_TEXT_CAP != TEXT_CAP
 %error "M5_TEXT_CAP must match host_tokenizer.asm TEXT_CAP"
 %endif
 %include "host_sampling.asm"
 %undef syscall
+
+; The desktop and its ABI are shared with the GA10x image. Only the
+; environment offsets differ. Keep M5's SM120 device and graph bindings.
+%define bm_env_ptr       env
+%define ENV_HUD_METRICS  M3E_HUD_METRICS
+%define ENV_LLM_OPS      M3E_LLM_OPS
+%define ENV_NET_POLL_RX  M3E_NET_POLL_RX
+%include "qwen35/bm_llm_ops.inc"

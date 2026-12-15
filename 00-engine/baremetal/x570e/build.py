@@ -20,8 +20,10 @@ INPUT = OUT / "inputs"
 MIB = 1 << 20
 PART = 512 * MIB
 SMALL = "Qwen3.5-0.8B-Q8_0.gguf"
-PRO = "Qwen3.5-35B-A3B-Q4_K_M.gguf"
+PRO = "Qwen3.5-35B-A3B-Q8_0.gguf"
+PRO_SHA = "3808866c016ab02b4adb26b873f7008a2cdd2c0704a39704050119ab0631db46"
 MODEL_NAMES = {
+    PRO_SHA: "Qwen3.5-35B-A3B Q8_0",
     "0ad885ffd4bb022fc4f0d33a3308fa108ef8613159d3b3a67e23abca056b7a6c": "Qwen3.5-0.8B Q8_0",
     "3b46d1066bc91cc2d613e3bc22ce691dd77e6f0d33c9060690d24ce6de494375": "Qwen3.5-35B-A3B Q4_K_M",
 }
@@ -32,8 +34,8 @@ def run(*args):
 
 
 def check_model(path, pro=False):
-    # The entire model needs a contiguous host allocation before VRAM upload.
-    limit = 21 * 1024 * MIB if pro else (1 << 32) - 1
+    # The verified 35B Q8_0 has a 16 MiB resident prefix and one part buffer.
+    limit = 36_903_139_968 if pro else (1 << 32) - 1
     size = path.stat().st_size
     if not path.is_file() or not 24 <= size <= limit:
         raise ValueError(f"{path}: expected a regular GGUF of 24..{limit} bytes")
@@ -65,6 +67,9 @@ def manifests(small, pro, rtl):
     # without a separate PRO model. Names are derived from the actual hash.
     shared = digest.digest()
     sha = bmload_manifest.sha256(pro) if pro else shared
+    streaming = pro is not None and sha.hex() == PRO_SHA
+    if large > 21 << 30 and not streaming:
+        raise ValueError("Only the pinned 35B Q8_0 has a validated streaming layout")
     small_name = MODEL_NAMES.get(shared.hex(), "Shared GGUF")
     large_name = MODEL_NAMES.get(sha.hex(), "PRO GGUF")
     flags = "%define LOAD_SRV_IP 0\n%define LOAD_SRV_PORT 0\n%define LOAD_FILES 1\n"
@@ -74,10 +79,22 @@ def manifests(small, pro, rtl):
         flags += f"%define X570E_PART_BYTES {PART}\n"
     if rtl:
         flags += "%define X570E_RTL_FIRST 1\n"
+    # The existing authenticated load path verifies part zero before parsing.
+    # The upload callback hashes the entire original GGUF before inference.
+    first_size, first_sha, tail = large, sha, ""
+    if streaming:
+        flags += "%define X570E_STREAM 1\n"
+        first_size = PART
+        h = hashlib.sha256()
+        with pro.open("rb") as f:
+            for _ in range(PART // (8 * MIB)):
+                h.update(f.read(8 * MIB))
+        first_sha = h.digest()
+        tail = f"stream_size: dq {large}\nstream_sha256: db " + ",".join(map(str, sha)) + "\n"
     (OUT / "manifest_defs.inc").write_text(flags)
     (OUT / "manifest.inc").write_text(
-        f"align 8, db 0\nload_manifest:\n    dq {large}\n    db " +
-        ",".join(map(str, sha)) + "\n    dd BM_PARSER_QWEN35,0\n    times 80 db 0\n")
+        f"align 8, db 0\nload_manifest:\n    dq {first_size}\n    db " +
+        ",".join(map(str, first_sha)) + "\n    dd BM_PARSER_QWEN35,0\n    times 80 db 0\n" + tail)
     print(f"QWEN.GGU CRC32 {crc:08x} / SHA256 {shared.hex()}", flush=True)
     if pro:
         print(f"PRO SHA256 {sha.hex()}", flush=True)
@@ -85,6 +102,7 @@ def manifests(small, pro, rtl):
 
 
 def compile_efi(nvidia, gsp):
+    run("bash", "x570e/build_intel.sh")
     # Rebuild both payloads so no previous board flags or firmware survive.
     run("make", "-B", "qwen35-efi", "TARGET=nvidia-rtx3080", "NASMFLAGS=-DX570E_USB",
         f"NVIDIA={nvidia}", f"FIRMWARE={gsp}")
@@ -95,9 +113,10 @@ def compile_efi(nvidia, gsp):
     run("nasm", "-Werror", "-f", "bin", "-DX570E_DIRECT", "x570e/menu.asm", "-o", OUT / "BOOTX64.EFI")
     run("nasm", "-Werror", "-f", "bin", "-Ibuild/bmb-fw-610/", "-Ibuild/x570e/",
         "-I../kernels/sm86/dense/", "-DBMB_STEP=9", "-DBMB_FW=610", "-DBMB_ENGINE",
-        "-DBM_M5", "-DX570E", "-DX570E_DIRECT", "drivers/nvidia_gb20x/bmb.asm", "-o", OUT / "PRO5000.EFI")
+        "-DBM_M5", "-DX570E", "-DX570E_DIRECT", "-DX570E_OS", "-DX570E_INTEL",
+        "drivers/nvidia_gb20x/bmb.asm", "-o", OUT / "PRO5000.EFI")
     run(sys.executable, "tests/bmb_audit.py", "9", OUT / "PRO5000.EFI", "--fw", "610",
-        "--engine", OUT, "--x570e", "--direct", "--blob", "build/m5blob/m5_blob.bin",
+        "--engine", OUT, "--x570e", "--direct", "--os", "--intel", "--blob", "build/m5blob/m5_blob.bin",
         "build/m5blob/m5_blob.elf", "bm_qwen35_entry")
 
 
@@ -122,9 +141,10 @@ def package(temp, small, pro, gsp, model_bytes):
     run("mcopy", "-i", fat, gsp, "::/GSP.DAT")
     run("mcopy", "-i", fat, small, "::/QWEN.GGU")
     if pro:
+        prefix = "Q" if "X570E_STREAM" in (OUT / "manifest_defs.inc").read_text() else "M"
         with pro.open("rb") as f:
             for i in range(part_count(pro.stat().st_size)):
-                part = temp / f"M{i:02d}.GGU"
+                part = temp / f"{prefix}{i:02d}.GGU"
                 with part.open("wb") as out:
                     for _ in range(PART // (8 * MIB)):
                         buf = f.read(8 * MIB)
@@ -145,7 +165,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--gguf", type=Path, default=INPUT / SMALL, help="shared or 3080 GGUF")
     ap.add_argument("--pro-gguf", type=Path, default=INPUT / PRO,
-                    help="separate PRO 5000 GGUF (up to 21 GiB, default Qwen3.5-35B-A3B Q4_K_M)")
+                    help="PRO GGUF (pinned Qwen3.5-35B-A3B Q8_0 or resident model up to 21 GiB)")
     ap.add_argument("--nvidia", type=Path, default=INPUT / "open-gpu-kernel-modules-610.43.02")
     ap.add_argument("--firmware", type=Path, default=INPUT / "gsp_ga10x.bin")
     ap.add_argument("--rtl-first", action="store_true", help="prefer RTL8125 for optional LAN mode")

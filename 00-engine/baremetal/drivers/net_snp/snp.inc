@@ -24,6 +24,7 @@
 %define NS_BS_LOCATE_DEVICE_PATH 184
 %define NS_BS_LOAD_IMAGE 200
 %define NS_BS_START_IMAGE 208
+%define NS_BS_UNLOAD_IMAGE 224
 %define NS_BS_STALL 248
 %define NS_BS_CONNECT_CONTROLLER 264
 %define NS_BS_DISCONNECT_CONTROLLER 272
@@ -48,6 +49,14 @@
 %define NS_FILTER_UNICAST_BROADCAST 5
 %define NS_MAX_SNP 16
 %define NS_TX_SLOTS 32                  ; net_tx_bufs: 32 x 2048
+%ifdef X570E_INTEL
+%ifndef X570E_DIRECT
+%error "Embedded Intel Ethernet requires the direct X570-E client"
+%endif
+%ifndef X570E
+%error "Embedded Intel Ethernet requires X570-E PCI IDs"
+%endif
+%endif
 %ifdef X570E_DIRECT
 %define NS_LINK_WAIT_10MS 500           ; 5 s on interactive startup
 %else
@@ -122,13 +131,22 @@ net_init:
 %ifdef X570E_DIRECT
     xor r13d,r13d                       ; normal PCI preference on first pick
 %endif
+%ifdef X570E_INTEL
+    mov byte [eth_intel_stage],0
+    mov qword [eth_intel_status],0
+%endif
     call net_snp_pick
     test rax,rax
     jnz .have_snp
     call net_snp_connect_fw
     call net_snp_pick
     test rax,rax
-%ifndef X570E_DIRECT
+%ifdef X570E_INTEL
+    jnz .have_snp
+    call net_snp_load_intel
+    call net_snp_pick
+    test rax,rax
+%elifndef X570E_DIRECT
     jnz .have_snp
     call net_snp_load_ipxe
     call net_snp_pick
@@ -136,6 +154,10 @@ net_init:
 %endif
     jz .fail
 .have_snp:
+%ifdef X570E_INTEL
+    mov byte [eth_intel_stage],7        ; distinguish unusable SNP from absent
+    mov qword [eth_intel_status],0
+%endif
     mov [net_snp],rax
     mov r12,[rax+NS_SNP_MODE]
     mov [net_snp_mode],r12
@@ -155,15 +177,24 @@ net_init:
     cmp dword [r12+NS_MODE_STATE],0
     jne .started
     ns_snp NS_SNP_START
+%ifdef X570E_INTEL
+    mov [eth_intel_status],rax
+%endif
 .started:
     cmp dword [r12+NS_MODE_STATE],1
     jne .initialized
     xor esi,esi
     xor edx,edx
     ns_snp NS_SNP_INITIALIZE
+%ifdef X570E_INTEL
+    mov [eth_intel_status],rax
+%endif
 .initialized:
     cmp dword [r12+NS_MODE_STATE],2
     jne .fail_state
+%ifdef X570E_INTEL
+    mov byte [eth_intel_stage],8
+%endif
     mov esi,NS_FILTER_UNICAST_BROADCAST
     xor edx,edx
     xor ecx,ecx
@@ -198,6 +229,15 @@ net_init:
 .alternate:
     call net_snp_pick
     test rax,rax
+%ifdef X570E_INTEL
+    jnz .switch
+    cmp r13d,0x15398086                 ; firmware only exposed the RTL8125
+    jne .ready
+    call net_snp_load_intel
+    call net_snp_pick
+    test rax,rax
+.switch:
+%endif
     jz .ready
     mov rsi,rax
     call net_snp_shutdown
@@ -483,7 +523,149 @@ net_snp_connect_fw:
     ret
 
 ; ----------------------------------------------------------------------------
-%ifndef X570E_DIRECT
+%ifdef X570E_INTEL
+; No firmware SNP after ConnectController. Try one known Intel controller
+; using only the driver compiled into this image. Leave other drivers bound.
+; Keep a started driver across DHCP retries, just like an onboard driver.
+net_snp_load_intel:
+    push rbx
+    push r12
+    mov byte [eth_intel_stage],1
+    mov edi,NS_BY_PROTOCOL
+    lea rsi,[ns_pci_io_guid]
+    xor edx,edx
+    lea rcx,[net_snp_count]
+    lea r8,[net_snp_buf]
+    ns_boot NS_BS_LOCATE_HANDLE_BUFFER
+    mov [eth_intel_status],rax
+    test rax,rax
+    jnz .ret
+    xor ebx,ebx
+.pci:
+    cmp rbx,[net_snp_count]
+    jae .none
+    mov rax,[net_snp_buf]
+    mov r12,[rax+rbx*8]
+    mov rdi,r12
+    call net_snp_pci_id
+    cmp eax,0x15398086                  ; I211-AT
+    je .intel
+    test r13d,r13d                      ; switching to the other onboard port?
+    jnz .next
+    cmp eax,0x100e8086                  ; QEMU e1000
+    je .intel
+    cmp eax,0x10d38086                  ; QEMU e1000e
+    je .intel
+.next:
+    inc rbx
+    jmp .pci
+.none:
+    mov rdi,[net_snp_buf]
+    ns_boot NS_BS_FREE_POOL
+    jmp .ret
+.intel:
+    mov rdi,[net_snp_buf]
+    ns_boot NS_BS_FREE_POOL
+    cmp byte [eth_intel_started],1
+    je .connect
+    ; iPXE requires LoadedImage.DeviceHandle to resolve to a device path.
+    ; Use the boot volume for provenance even on a memory-to-memory load.
+    mov byte [eth_intel_stage],2
+    mov rdi,[net_snp_image]
+    lea rsi,[ns_loaded_image_guid]
+    lea rdx,[net_snp_li]
+    ns_boot NS_BS_HANDLE_PROTOCOL
+    mov [eth_intel_status],rax
+    test rax,rax
+    jnz .ret
+    mov rax,[net_snp_li]
+    test rax,rax
+    jz .ret
+    mov rdi,[rax+NS_LI_DEVICE_HANDLE]
+    lea rsi,[ns_device_path_guid]
+    lea rdx,[net_snp_dp]
+    ns_boot NS_BS_HANDLE_PROTOCOL
+    mov [eth_intel_status],rax
+    test rax,rax
+    jnz .ret
+    mov rsi,[net_snp_dp]
+    test rsi,rsi
+    jz .ret
+    lea rdi,[net_snp_path]
+    lea rbx,[net_snp_path+1024-NS_IPXE_NODE_LEN]
+.node:
+    cmp byte [rsi],0x7f
+    je .append
+    movzx ecx,word [rsi+2]
+    cmp ecx,4
+    jb .ret
+    lea rax,[rdi+rcx]
+    cmp rax,rbx
+    ja .ret
+    rep movsb
+    jmp .node
+.append:
+    cmp dword [rsi],0x0004ff7f
+    jne .ret
+    lea rax,[net_snp_path]
+    cmp rdi,rax
+    je .ret
+    lea rsi,[ns_ipxe_node]
+    mov ecx,NS_IPXE_NODE_LEN
+    rep movsb
+    mov byte [eth_intel_stage],3
+    mov qword [net_snp_ipxe],0
+    xor edi,edi
+    mov rsi,[net_snp_image]
+    lea rdx,[net_snp_path]
+    lea rcx,[eth_intel_driver]
+    mov r8d,eth_intel_driver_end-eth_intel_driver
+    lea r9,[net_snp_ipxe]
+    ns_boot NS_BS_LOAD_IMAGE
+    mov [eth_intel_status],rax
+    test rax,rax
+    jnz .load_error
+    mov rdi,[net_snp_ipxe]
+    test rdi,rdi
+    jz .ret
+    mov byte [eth_intel_stage],4
+    xor esi,esi
+    xor edx,edx
+    ns_boot NS_BS_START_IMAGE
+    mov [eth_intel_status],rax
+    test rax,rax
+    jnz .clear
+    mov byte [eth_intel_started],1
+.connect:
+    mov byte [eth_intel_stage],5
+    mov qword [net_snp_ipxe+8],0
+    mov rdi,r12
+    lea rsi,[net_snp_ipxe]
+    xor edx,edx
+    xor ecx,ecx
+    ns_boot NS_BS_CONNECT_CONTROLLER
+    mov [eth_intel_status],rax
+    test rax,rax
+    jnz .ret
+    mov byte [eth_intel_stage],6
+    jmp .ret
+.load_error:
+    ; Security policy can reject an image while returning a loaded handle.
+    ; Unload that handle without ever invoking StartImage on it.
+    mov rdx,0x800000000000001a
+    cmp rax,rdx
+    jne .clear
+    mov rdi,[net_snp_ipxe]
+    test rdi,rdi
+    jz .clear
+    ns_boot NS_BS_UNLOAD_IMAGE
+.clear:
+    mov qword [net_snp_ipxe],0
+.ret:
+    pop r12
+    pop rbx
+    ret
+%elifndef X570E_DIRECT
 ; net_snp_load_ipxe: load and start \EFI\NET\IPXE.EFI from our boot volume,
 ; then give it every supported NIC: DisconnectController, ConnectController
 ; with iPXE only, not recursive. Prints each step; no effect without the file.

@@ -669,7 +669,15 @@ net_poll:
     push r14
     push r15
     call net_poll_rx_only
-%ifndef X570E_DIRECT
+%ifdef X570E_OS
+    cmp byte [wm_lan],0
+    je .done
+%else
+%ifdef X570E_DIRECT
+%define NET_CLIENT_ONLY
+%endif
+%endif
+%ifndef NET_CLIENT_ONLY
     call net_tcp_tick
     cmp byte [net_in_infer],0
     jne .done

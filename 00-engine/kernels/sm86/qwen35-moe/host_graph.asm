@@ -327,6 +327,10 @@ graph_init:
     RANGE hvalue,1,64
     RANGE rope_dim,2,256
     RANGE max_seq,1,65536
+%ifdef M3E_UPLOAD
+    ; M5 can select a larger validated native context for the streamed model.
+    call m5_stream_context
+%endif
     test byte [dim],31
     jnz bad_shape
     test byte [rope_dim],1
@@ -736,7 +740,17 @@ graph_alloc:
 .have_imma:
 %ifdef SASS_SM120
 %ifndef NO_D3_ROUTER_FP16
+%ifdef M3E_UPLOAD
+    ; d3_router_exact scans raw tensor bytes on the CPU. Streamed M5
+    ; keeps just the header resident and uses the GPU router paths below.
+    mov rax,[rel env]
+    cmp qword [rax+M3E_UPLOAD],0
+    jne .skip_router_scan
+%endif
     call d3_prepare_router_bf16
+%ifdef M3E_UPLOAD
+.skip_router_scan:
+%endif
 %endif
 %endif
     mov edi,4<<20

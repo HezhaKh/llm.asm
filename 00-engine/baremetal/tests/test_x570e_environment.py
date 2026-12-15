@@ -1,6 +1,5 @@
 """Run the NASM environment report on x86-64 Linux with cached loader fixtures."""
 from pathlib import Path
-import re
 import subprocess
 import tempfile
 
@@ -10,11 +9,14 @@ HARNESS = """
 bits 64
 default rel
 global _start
-%define CHAT_TEMP 8192
+%define X570E_OS 1
 %define HTTP_MSG_TEXT_CAP 16384
 %define EH_VRAM_VA 0x2000000000
-%define X570E_SMALL_NAME 'Qwen3.5-0.8B Q8_0'
-%define X570E_LARGE_NAME 'Qwen3.5-35B-A3B Q4_K_M'
+%if LARGE
+%define X570E_MODEL_NAME 'Qwen3.5-35B-A3B Q8_0'
+%else
+%define X570E_MODEL_NAME 'Qwen3.5-0.8B Q8_0'
+%endif
 %define WIDTH_UINT32 2
 %define BY_PROTOCOL 2
 %define PCI_IO_PCI_READ 48
@@ -156,11 +158,10 @@ eh_vram_limit: dq 47500 << 20
 desk_w: dd 3840
 desk_h: dd 2160
 desk_3080_id: dd 0x220a10de
-desk_active: db ACTIVE
+desk_fb: dq ACTIVE
 desk_3080: db FOUND
 desk_on_3080: db MATCHED
-chat_effort: db EFFORT
-x570e_large: db LARGE
+agent_effort: db EFFORT
 eh_vram_va_cur: dq EH_VRAM_VA+(CURSOR << 20)
 section .bss
 ENV_BSS
@@ -172,22 +173,16 @@ http_msg_text_buf: resb HTTP_MSG_TEXT_CAP
 
 
 def test_environment():
-    # Assemble the actual helpers without the full chat loop or its stub report.
-    chat = (ROOT / "x570e/chat.inc").read_text()
-    helpers = [re.search(rf"^%macro {name} .*?^%endmacro", chat, re.M | re.S)[0]
-               for name in ("chat_add", "chat_num")]
-    helpers += [re.search(rf"^{name}:\n(?:[ .;].*\n|\n)+", chat, re.M)[0]
-                for name in ("chat_append", "chat_uint", "chat_model", "chat_hardware", "chat_effort_name")]
-    strings = [re.search(rf"^{name}: +db .*", chat, re.M)[0] for name in
-               ("chat_engine", "chat_lf", "chat_small", "chat_large", "chat_off", "chat_low",
-                "chat_high", "chat_monitor", "chat_missing", "chat_spare")]
+    # Bind the desktop's actual formatting helpers and hardware labels.
+    tools = (ROOT / "x570e/tools.inc").read_text()
+    helpers = tools[:tools.index('%include "x570e/files.inc"')]
+    strings = tools[tools.index("chat_lf:"):tools.index("tool_dev:")]
     with tempfile.TemporaryDirectory() as tmp:
         src, obj, exe = [Path(tmp) / name for name in ("env.asm", "env.o", "env")]
-        src.write_text(HARNESS.replace("; HELPERS", "\n".join(helpers))
-                       .replace("; STRINGS", "\n".join(strings)))
+        src.write_text(HARNESS.replace("; HELPERS", helpers).replace("; STRINGS", strings))
 
         def report(**changes):
-            flags = dict(ACTIVE=1, FOUND=1, MATCHED=1, EFFORT=2, LARGE=1, CURSOR=22000, COUNT=0)
+            flags = dict(ACTIVE=1, FOUND=1, MATCHED=1, EFFORT=2, LARGE=1, CURSOR=42534, COUNT=0)
             flags.update(changes)
             flags.update(OUTPUT=3072 if flags["COUNT"] else 600, EXPECT_FREE=int(flags["COUNT"] > 0))
             subprocess.run(["nasm", "-Werror", "-f", "elf64", src, "-o", obj,
@@ -196,21 +191,26 @@ def test_environment():
             data = subprocess.check_output([exe], timeout=5)
             text, nul, tail = data.partition(b"\0")
             assert nul and not any(tail) and text.endswith(b"\n")
-            assert max(map(len, text.splitlines())) <= 33
+            # PCI and CPU rows wrap at 33 bytes. The desktop's GPU labels are wider.
+            rows = text if flags["COUNT"] else text.split(b"CPU\n", 1)[1].split(b"Inference on ", 1)[0]
+            assert max(map(len, rows.splitlines())) <= 33
+            assert max(map(len, text.splitlines())) <= 48
             return " ".join(text.decode("ascii").split())
 
         live = report()
         assert "No installed OS in use CPU " in live and "RTX PRO 5000 Blackwell" in live
-        assert "Qwen3.5-35B-A3B Q4_K_M Effort high" in live
-        assert "48991 MiB Engine usable 47116 MiB Allocated 21616 MiB" in live
+        assert "Qwen3.5-35B-A3B Q8_0 Effort high" in live
+        assert "48991 MiB Engine usable 47116 MiB Allocated 42150 MiB" in live
         assert "3840 x 2160 RTX 3080 drives display." in live and "10de:220a" in live
         spare = report(MATCHED=0, LARGE=0, EFFORT=1, LONG_BRAND=1, CURSOR=384)
         assert "ABCDEFGHIJKLMNOP" * 3 in spare.replace(" ", "")
         assert "Qwen3.5-0.8B Q8_0 Effort low" in spare and "Allocated 0 MiB" in spare
-        assert "Idle for inference." in spare and "10de:220a" in spare
+        assert "RTX 3080 detected, active display unconfirmed." in spare and "10de:220a" in spare
+        assert "Effort xhigh" in report(EFFORT=3)
         text = report(ACTIVE=0, FOUND=0, MATCHED=0, EFFORT=0, NO_BRAND=1, CURSOR=0)
         assert "brand unavailable" in text and "Allocated unknown" in text
         assert "Effort off" in text and "UEFI text console" in text and "10de:" not in text
+        assert "RTX 3080 not detected." in text
         pci = report(COUNT=8)
         assert "10de:2206 030000 Display" in pci and "10de:2bb3 030200 Display" in pci
         assert "1022:149c 0c0330 USB" in pci and "1234:0001 010802 NVM storage" in pci

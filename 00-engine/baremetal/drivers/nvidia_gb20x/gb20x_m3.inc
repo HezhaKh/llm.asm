@@ -34,13 +34,9 @@
 %endif
 %define M3_OUT_CHUNK 240
 
-%ifdef X570E
-%ifdef BM_M5
-%ifdef BMB_ENGINE
-%define M5_LOCAL_CHAT
-%include "x570e/chat.inc"
-%endif
-%endif
+%ifdef X570E_OS
+%include "x570e/os.inc"
+%include "x570e/tools.inc"
 %endif
 
 ; m3_run(rdi = bm_model) -> eax = 1 self-test ran and serving ended by key,
@@ -92,6 +88,22 @@ m3_run:
     mov rax,[eh_tsc_ms]
     mov [rdi+M3E_TSC_MS],rax
     mov qword [rdi+M3E_GENERATE],0
+%ifdef X570E_OS
+    lea rax,[llm_ops_table]
+    mov [rdi+M3E_LLM_OPS],rax
+    lea rax,[q35_hud_metrics]
+    mov [rdi+M3E_HUD_METRICS],rax
+    lea rax,[x570e_os_run]
+    mov [rdi+M3E_OS_RUN],rax
+    lea rax,[net_poll_rx_only]
+    mov [rdi+M3E_NET_POLL_RX],rax
+%ifdef X570E_STREAM
+    mov rax,[stream_size]
+    mov [rdi+M3E_GGUF_SIZE],rax
+    lea rax,[x570e_upload]
+    mov [rdi+M3E_UPLOAD],rax
+%endif
+%endif
     lea rdi,[m3_k_blob]
     call m3_say
     mov rax,r12
@@ -125,14 +137,9 @@ m3_run:
     test r12,r12
     jnz .fail
     ; serve
-%ifdef M5_LOCAL_CHAT
-    cmp byte [m3b_net_up],0
-    jne .http
-    call x570e_chat
-    test eax,eax
-    jz .fail
+%ifdef X570E_OS
+    ; The OS ran inside m3_enter under the live abort guard.
     jmp .served
-.http:
 %endif
     lea rdi,[m3_k_model_name]
     call http_set_model_name
@@ -375,13 +382,12 @@ m3_serve:
 
 
 %macro M3_DATA 0
-%ifdef BM_M5
-%ifdef M5_LOCAL_CHAT
-X570E_CHAT_DATA
-m3_k_model_name: db 'qwen3.5',0
-%else
-m3_k_model_name: db 'qwen3.5-35b-a3b',0
+%ifdef X570E_OS
+X570E_OS_DATA
+X570E_TOOLS_DATA
 %endif
+%ifdef BM_M5
+m3_k_model_name: db 'qwen3.5-35b-a3b',0
 m3_k_blob: db 'M5 blob at ',0
 m3_k_rc: db 'M5 engine rc ',0
 m3_k_fault: db ' fault ',0

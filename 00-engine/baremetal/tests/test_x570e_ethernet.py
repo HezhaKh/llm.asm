@@ -194,8 +194,8 @@ def test_ethernet():
         return re.search(pattern, (ROOT / path).read_text(), re.M | re.S)[0]
 
     helpers = [
-        source("x570e/chat.inc", r"^%macro chat_add .*?^%endmacro"),
-        source("x570e/chat.inc", r"^chat_append:.*?^    ret"),
+        source("x570e/tools.inc", r"^%macro chat_add .*?^%endmacro"),
+        source("x570e/tools.inc", r"^chat_append:.*?^    ret"),
         source("drivers/nvidia_gb20x/gb20x_m3_bmb.inc", r"^m3b_net_stop:.*?^    ret"),
         source("net/tcp_client.inc", r"^%macro TCPC_HOOK .*?^%endmacro"),
         source("net/tcp.inc", r"^net_tcp_rx:.*?^\.ret:\n    ret"),

@@ -1,3 +1,4 @@
+%ifndef X570E_OS
 idt: resb 4096
 tss: resb 104
 handle: resq 1
@@ -297,11 +298,14 @@ bm_sys_end:     resq 1
 bm_vram_va_cur: resq 1
 bm_vram_va_mapped: resq 1
 q35_env:        resq 32
+%endif
 ; --- llm.asm Split-Pane TUI & Live nvtop GPU HUD State ---
 vp_x0:          resd 1
 vp_x1:          resd 1
 vp_y1:          resd 1
+%ifndef X570E_OS
 tui_active:     resb 1
+%endif
 hud_cur_gpu_pct: resb 1
 hud_idle_cnt:   resb 1
 resb 1
@@ -321,6 +325,7 @@ reserve_align 64
 q35_hud_metrics: resb 128
 reserve_align 4096
 q35_sb_buf:     resb 4096
+%ifndef X570E_OS
 %include "net/net_state.inc"
 ; --- Real-Hardware Boot & USB xHCI Keyboard State ---
 serial_present:     resb 1
@@ -342,6 +347,7 @@ xhci_kbuf:          resb 64
 xhci_prev_rep:      resb 8
 xhci_mods:          resb 1
 resb 7
+%endif
 %ifdef QWEN35_ENGINE
 ; --- Self-Evolving Bare-Metal OS V1 State (HAL + Theme + WM + AppFS + Agent + TinyC) ---
 reserve_align 64

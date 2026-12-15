@@ -16,10 +16,9 @@ default rel
 global usb_report,chat_temp,mock,usb_io,no_method
 %define reserve_align alignb
 %define HTTP_MSG_TEXT_CAP 16384
-%define CHAT_TEMP 8192
 section .text
 @EFI@
-@CHAT@
+@TOOLS@
 %include "x570e/peripherals.inc"
 usb_report:
     call peripheral_report
@@ -69,16 +68,15 @@ PERIPHERAL_BSS
 
 def build():
     bmb = (ROOT / "drivers/nvidia_gb20x/bmb.asm").read_text()
-    chat = (ROOT / "x570e/chat.inc").read_text()
+    tools = (ROOT / "x570e/tools.inc").read_text()
     constants = ("BY_PROTOCOL", "BS_FREE_POOL", "BS_HANDLE_PROTOCOL", "BS_LOCATE_HANDLE_BUFFER")
     efi = "".join(line for line in bmb.splitlines(True) if line.startswith(
         tuple("%define " + key + " " for key in constants)))
     efi += bmb[bmb.index("efi_call:"):bmb.index("%macro say ")]
-    helpers = chat[chat.index("%macro chat_add "):chat.index("%macro chat_num ")]
-    helpers += chat[chat.index("chat_append:"):chat.index("chat_match:")]
+    helpers = tools[:tools.index("chat_effort_name:")]
     with tempfile.TemporaryDirectory() as tmp:
         src, obj, lib = [Path(tmp) / ("usb." + ext) for ext in ("asm", "o", "so")]
-        src.write_text(ASM.replace("@EFI@", efi).replace("@CHAT@", helpers))
+        src.write_text(ASM.replace("@EFI@", efi).replace("@TOOLS@", helpers))
         subprocess.run(["nasm", "-Werror", "-f", "elf64", src, "-o", obj], cwd=ROOT, check=True)
         subprocess.run(["ld", "-shared", "-Bsymbolic", "-z", "noexecstack", obj, "-o", lib], check=True)
         return C.CDLL(str(lib))

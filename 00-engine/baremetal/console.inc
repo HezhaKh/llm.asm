@@ -1,3 +1,4 @@
+%ifndef X570E_OS
 serial_init:
     ; Probe 16550 UART scratch register (0x3ff) so real motherboards without
     ; COM1 do not spin on LSR or flood phantom 0xFF RX bytes.
@@ -101,13 +102,19 @@ emit_efi_conout:
     pop rax
     ret
 
+%endif
+
+; The M5 desktop uses the same glyph and scrolling paths on its own GOP
+; surface. Its UEFI keyboard adapter replaces the post-boot device drivers.
 emit:
+%ifndef X570E_OS
     call emit_serial_only
     cmp byte [efi_conout_en],0
     je .chk_draw
     call emit_efi_conout
     ret
 .chk_draw:
+%endif
     cmp byte [draw_enabled],0
     je .ret
     push rax
@@ -492,6 +499,7 @@ chat_font_entry:
     pop rcx
     ret
 
+%ifndef X570E_OS
 ; print_dec(rax = unsigned u64) -> emits decimal ASCII
 print_dec:
     push rbx
@@ -1361,3 +1369,4 @@ firmware_radix_test:
 .bad:
     xor eax,eax
     ret
+%endif

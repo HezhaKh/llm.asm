@@ -116,6 +116,23 @@ desk_find_display:
     jz .next
     test al,3
     jnz .next
+%ifdef X570E_OS
+    ; The PRO owns a live compute aperture. Never use that range for GOP
+    ; output, even if firmware still advertises it as a usable fallback.
+    mov rcx,[bar_base+8]
+    test rcx,rcx                      ; no such aperture on QEMU edu
+    jz .separate
+    mov rdx,rcx
+    add rdx,[bar_len+8]
+    jc .next
+    cmp rax,rdx
+    jae .separate
+    sub rcx,rax
+    jb .next
+    cmp rcx,[r14+32]
+    jb .next
+.separate:
+%endif
     add rax,[r14+32]
     jc .next
     dec rax

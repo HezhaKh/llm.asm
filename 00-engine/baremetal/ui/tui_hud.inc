@@ -19,6 +19,11 @@
 %define HUD_W               460
 %define HUD_IN_X            810
 %define HUD_IN_W            436
+%ifdef X570E_STREAM
+%define HUD_CTX_DIGITS      6          ; 262144 tokens
+%else
+%define HUD_CTX_DIGITS      5
+%endif
 
 ; Shared metrics struct offsets (populated by active model engine)
 %define HM_CTX_POS          0
@@ -760,6 +765,7 @@ tui_draw_spark:
 ; ----------------------------------------------------------------------------
 ; Hardware Telemetry Probing & Sampling (GA102 BAR0 + R610 GSP-RM)
 ; ----------------------------------------------------------------------------
+%ifndef X570E_OS                       ; GB202 uses x570e/hud.inc
 tui_probe_hw_info:
     push rbx
     push rcx
@@ -950,6 +956,7 @@ tui_push_gpu_sample:
     pop rbx
     ret
 
+%endif
 tui_push_tps_sample:
     push rcx
     push rdx
@@ -1012,6 +1019,13 @@ tui_draw_hud_cards:
     call fb_text1x
 
     ; Card 1 static hardware lines
+%ifdef X570E_OS
+    cmp dword [hud_pcie_gen],0
+    jne .pcie_ok
+    hud_text HUD_IN_X,112,hud_no_link,TH_MUTED
+    jmp .device
+.pcie_ok:
+%endif
     mov edi,HUD_IN_X
     mov esi,112
     lea rdx,[k_hud_pcie]
@@ -1047,6 +1061,7 @@ tui_draw_hud_cards:
     mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
+.device:
     mov dword [hud_str_buf+0],'ID: '
     mov eax,[gpu_pci_id]
     lea rdi,[hud_str_buf+4]
@@ -1171,6 +1186,9 @@ tui_hud_refresh_cards:
     push r15
 
     ; === Card 1: P-State & Die Temp ===
+%ifdef X570E_OS
+    HUD_FIELDS
+%else
     mov edi,HUD_IN_X
     mov esi,146
     lea rdx,[k_hud_pstat]
@@ -1295,6 +1313,7 @@ tui_hud_refresh_cards:
     mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
+%endif
     mov edi,HUD_IN_X
     mov esi,239
     mov edx,HUD_IN_W
@@ -1307,6 +1326,10 @@ tui_hud_refresh_cards:
 
     mov edi,HUD_IN_X
     mov esi,346
+%ifdef X570E_OS
+    lea rdx,[hud_graph_scale]
+    mov ecx,[os_theme+TH_MUTED]
+%else
     lea rdx,[k_hud_gr_idle]
     mov ecx,[os_theme+TH_MUTED]
     cmp dword [q35_hud_metrics+HM_INFERRING],0
@@ -1314,6 +1337,7 @@ tui_hud_refresh_cards:
     lea rdx,[k_hud_gr_busy]
     mov ecx,[os_theme+TH_LIME]
 .gr_ft:
+%endif
     mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
@@ -1357,7 +1381,9 @@ tui_hud_refresh_cards:
     mov ecx,13
     mov r8d,ebx
     call tui_draw_seg_bar
+%ifndef X570E_OS
     pop r9
+%endif
 
     lea rdi,[hud_str_buf]
     mov esi,ebx
@@ -1367,6 +1393,9 @@ tui_hud_refresh_cards:
     mov edi,1204
     mov esi,386
     lea rdx,[hud_str_buf]
+%ifdef X570E_OS
+    pop r9                              ; tui_fmt_u64 clobbers r9d
+%endif
     mov ecx,r9d
     mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
@@ -1638,7 +1667,7 @@ tui_hud_refresh_cards:
     call fb_text1x
     lea rdi,[hud_str_buf]
     mov rsi,[q35_hud_metrics+HM_CTX_POS]
-    mov edx,5
+    mov edx,HUD_CTX_DIGITS
     mov cl,' '
     call tui_fmt_u64
     mov edi,866
@@ -1647,7 +1676,7 @@ tui_hud_refresh_cards:
     mov ecx,[os_theme+TH_TEXT]
     mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
-    mov edi,910
+    mov edi,870 + 8*HUD_CTX_DIGITS
     mov esi,610
     lea rdx,[k_hud_slash]
     mov ecx,[os_theme+TH_DIM]
@@ -1655,16 +1684,16 @@ tui_hud_refresh_cards:
     call fb_text1x
     lea rdi,[hud_str_buf]
     mov rsi,[q35_hud_metrics+HM_CTX_MAX]
-    mov edx,5
+    mov edx,HUD_CTX_DIGITS
     mov cl,' '
     call tui_fmt_u64
-    mov edi,926
+    mov edi,886 + 8*HUD_CTX_DIGITS
     mov esi,610
     lea rdx,[hud_str_buf]
     mov ecx,[os_theme+TH_TEAL]
     mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
-    mov edi,974
+    mov edi,894 + 16*HUD_CTX_DIGITS
     mov esi,610
     lea rdx,[k_hud_fp16]
     mov ecx,[os_theme+TH_MUTED]
@@ -1679,7 +1708,7 @@ tui_hud_refresh_cards:
     call fb_text1x
     lea rdi,[hud_str_buf]
     mov rsi,[q35_hud_metrics+HM_TOTAL_GEN]
-    mov edx,5
+    mov edx,HUD_CTX_DIGITS
     mov cl,' '
     call tui_fmt_u64
     mov edi,866
@@ -1688,7 +1717,7 @@ tui_hud_refresh_cards:
     mov ecx,[os_theme+TH_TEXT]
     mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
-    mov edi,914
+    mov edi,874 + 8*HUD_CTX_DIGITS
     mov esi,628
     lea rdx,[k_hud_turns]
     mov ecx,[os_theme+TH_MUTED]
@@ -1699,7 +1728,7 @@ tui_hud_refresh_cards:
     mov edx,3
     mov cl,' '
     call tui_fmt_u64
-    mov edi,1026
+    mov edi,986 + 8*HUD_CTX_DIGITS
     mov esi,628
     lea rdx,[hud_str_buf]
     mov ecx,[os_theme+TH_TEXT]
@@ -1782,6 +1811,12 @@ tui_hud_refresh_cards:
     mov rdi,rax
     lea r14,[net_fmt_buf+60]
     lea rsi,[k_hud_net_p8080]
+%ifdef X570E_OS
+    cmp byte [wm_lan],1
+    je .endpoint
+    lea rsi,[hud_net_bracket]
+.endpoint:
+%endif
     call http_buf_puts
     mov rsi,[net_name_ptr]
     call http_buf_puts
@@ -1826,11 +1861,13 @@ tui_hud_refresh:
 
     call tui_tick_uptime
     call tui_push_gpu_sample
+%ifndef X570E_OS
     test ebx,1
     jz .no_ps
     call tui_query_pstate
     call tui_query_temp
 .no_ps:
+%endif
     test ebx,2
     jz .no_tps
     mov edi,[q35_hud_metrics+HM_CUR_TPS10]
@@ -1841,8 +1878,12 @@ tui_hud_refresh:
     call wm_draw_chat_mode_chip
     ; Only redraw nvtop cards if Right Pane is currently showing HUD!
     cmp byte [wm_right_mode],WM_MODE_HUD
-    jne .ret
+    jne .shown
     call tui_hud_refresh_cards
+.shown:
+%ifdef X570E_OS
+    call hud_present
+%endif
 .ret:
     pop rbx
     ret

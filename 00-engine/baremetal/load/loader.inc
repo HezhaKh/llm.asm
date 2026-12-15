@@ -98,6 +98,11 @@ load_one:
     say k_bytes_nl
     ; buffer
     mov rdx,[rbx+LM_BYTES]
+%ifdef X570E_STREAM
+    ; First part initially starts at base. Later transfers leave the
+    ; authenticated GGUF metadata and tokenizer at base undisturbed.
+    add rdx,X570E_PREFIX
+%endif
     add rdx,4095
     shr rdx,12
     mov [rbp+BM_PAGES],rdx

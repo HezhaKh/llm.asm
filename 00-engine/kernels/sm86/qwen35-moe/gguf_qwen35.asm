@@ -81,6 +81,17 @@ gg_open:
     test rax,rax
     js fail_gguf
     mov [file_base],rax
+%ifdef M3E_UPLOAD
+    ; A streamed M5 model has only the first 16 MiB in host memory.
+    ; Constrain every NEED while parsing strings, metadata and the index.
+    mov rcx,[rel env]
+    cmp qword [rcx+M3E_UPLOAD],0
+    je .mapped
+    mov ecx,16<<20
+    cmp r13,rcx
+    cmova r13,rcx
+.mapped:
+%endif
     add r13,rax
     mov [file_end],r13
     mov rdi,r12
@@ -225,6 +236,16 @@ gg_open:
     mov rax,[file_end]
     sub rax,r13
     jc fail_gguf
+%ifdef M3E_UPLOAD
+    ; The aligned data offset must fit the prefix. Only tensor extents
+    ; are checked against the full GGUF length, using 64-bit offsets.
+    mov rcx,[rel env]
+    mov rax,[rcx+M3E_GGUF_SIZE]
+    mov rdx,r13
+    sub rdx,[file_base]
+    sub rax,rdx
+    jc fail_gguf
+%endif
     mov [data_bytes],rax
     lea r15,[tensor_index]
     mov r14,[tensor_count]

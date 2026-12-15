@@ -1,4 +1,8 @@
-"""Boot the PRO Ethernet client in OVMF without a model, GPU or external network."""
+"""Boot the PRO Ethernet client in OVMF without a model, GPU or external network.
+
+Pass --intel to also test the embedded Intel driver with the NIC ROM disabled.
+"""
+import argparse
 import os
 from pathlib import Path
 import shutil
@@ -18,21 +22,106 @@ PROBE = """
     mov rax,[bs]
     mov [net_snp_bs],rax
     call net_calibrate_tsc
-    call act_network
+%ifdef X570E_INTEL
+    cmp byte [eth_intel_started],0
+    jne .driver_error
+%endif
+    call wm_ethernet_init
     mov ebx,eax
     mov rsi,rdi
     call .write
+%ifdef X570E_INTEL
+    cmp byte [eth_intel_started],1
+    jne .driver_error
+    cmp qword [net_snp_ipxe],0
+    je .driver_error
+%endif
     test ebx,ebx
     jz .stop
     cmp dword [net_gw],0x0100070a    ; only our private socketpair fixture
     jne .stop
+%ifdef PROBE_KEY
+    ; Use a temporary Simple Text Input table. The command, confirmation
+    ; prompt, key drain, network stack and chat log are production code.
+    sub rsp,48
+    mov rax,[con_in]
+    mov [rsp+24],rax
+    lea rax,[.read_key]
+    mov [rsp+CON_IN_READ_KEY],rax
+    mov dword [rsp+16],0
+    mov [con_in],rsp
+    mov rax,[net_tx_pkts]
+    mov [rsp+32],rax
+    lea rsi,[.cmd]
+    lea rdi,[agent_input_buf]
+    mov ecx,.cmd_end-.cmd
+    rep movsb
+    call wm_net_probe
+    mov ebx,eax
+    cmp dword [rsp+16],3
+    jne .command_error
+%if PROBE_KEY == 'n'
+    ; The desktop already has its lease. A decline must send no packets.
+    mov rax,[net_tx_pkts]
+    cmp rax,[rsp+32]
+    jne .command_error
+    cmp byte [web_result],0
+    jne .command_error
+%endif
+    mov rax,[rsp+24]
+    mov [con_in],rax
+    add rsp,48
+    cmp byte [http_token],0
+    jne .command_error
+    mov ecx,[chat_log_count]
+    test ecx,ecx
+    jz .command_error
+    cmp ecx,1024
+    ja .command_error
+    lea rsi,[chat_log_buf]
+.chat:
+    lodsw                             ; low byte is the glyph, high byte its tag
+    out 0xe9,al
+    loop .chat
+    jmp .stop
+.cmd: db '/net test',0
+.cmd_end:
+.read_key:
+    ; EFIAPI RCX = This, RDX = key. A stale Y must never grant consent.
+    inc dword [rcx+16]
+    mov dword [rdx],'Y' << 16
+    cmp dword [rcx+16],1
+    je .key_ready
+    mov rax,0x8000000000000006         ; EFI_NOT_READY, queue drained
+    cmp dword [rcx+16],2
+    je .key_return
+    cmp dword [rcx+16],3
+    jne .command_error
+    mov dword [rdx],PROBE_KEY << 16
+.key_ready:
+    xor eax,eax
+.key_return:
+    ret
+.command_error:
+    mov eax,20
+    out 0xf4,eax
+    jmp $
+%else
     lea rdi,[.url]
-    call act_fetch
+    call web_fetch
+    lea rdi,[web_result]
     mov ebx,eax
     mov rsi,rdi
     call .write
     jmp .stop
 .url: db 'http://example.com/',0
+%endif
+%ifdef X570E_INTEL
+.driver_error:
+    mov eax,19
+    out 0xf4,eax
+    jmp $
+%endif
 .write:
     lodsb
     test al,al
@@ -52,6 +141,7 @@ PROBE = """
     or al,[net_dhcp_ok]
     or al,[m3b_net_up]
     or al,[net_snp_ready]
+    or al,[wm_lan]
     or al,[dns_waiting]
     or al,[tcpc_state]
     or al,[dhcp_state]
@@ -64,7 +154,7 @@ PROBE = """
 """
 
 
-def build(tmp):
+def build(tmp, intel=False, probe_key=None):
     boot = tmp / "esp/EFI/BOOT"
     boot.mkdir(parents=True)
     src = (ROOT / "drivers/nvidia_gb20x/bmb.asm").read_text()
@@ -72,16 +162,27 @@ def build(tmp):
     assert src.count(anchor) == 1
     test = tmp / "client.asm"
     test.write_text(src.replace(anchor, anchor + PROBE))
+    flags = ["-DX570E_INTEL"] if intel else []
+    if probe_key:
+        flags.append(f"-DPROBE_KEY={ord(probe_key)}")
     subprocess.run(["nasm", "-Werror", "-f", "bin", "-Ibuild/bmb-fw-610/", "-Ibuild/x570e/",
                     "-I../kernels/sm86/dense/", "-DBMB_STEP=9", "-DBMB_FW=610", "-DBMB_ENGINE",
-                    "-DBM_M5", "-DX570E", "-DX570E_DIRECT", test, "-o", boot / "BOOTX64.EFI"],
+                    "-DBM_M5", "-DX570E", "-DX570E_DIRECT", "-DX570E_OS", *flags,
+                    test, "-o", boot / "BOOTX64.EFI"],
                    cwd=ROOT, check=True)
+    if intel:
+        driver = (ROOT / "build/x570e/intel.efidrv").read_bytes()
+        assert driver and (boot / "BOOTX64.EFI").read_bytes().count(driver) == 1
 
 
 # The "Internet" is a local AF_UNIX socketpair with no IP sockets or
 # forwarding. QEMU carries Ethernet frames prefixed by a four-byte length.
 MAC = bytes.fromhex("020000000001")
 ROUTER = socket.inet_aton("10.7.0.1")
+# The DHCP exchange can populate the guest's ARP cache. Use a separate
+# lease server so reaching the DNS server and gateway always needs ARP.
+DHCP_MAC = bytes.fromhex("020000000002")
+DHCP = socket.inet_aton("10.7.0.2")
 CLIENT = socket.inet_aton("10.7.0.12")
 ANSWER = socket.inet_aton("93.184.216.34")
 
@@ -115,13 +216,14 @@ def reply(frame, seen):
         body = packet[8:]
         if (src, dst) == (68, 67) and b"llm-asm" in body:
             # Echo the transaction ID, hardware address and magic cookie.
+            sender = DHCP
             kind = body[242]
             assert kind in (1, 3)
             seen.add("discover" if kind == 1 else "request")
-            options = (bytes([53, 1, 2 if kind == 1 else 5, 54, 4]) + ROUTER +
+            options = (bytes([53, 1, 2 if kind == 1 else 5, 54, 4]) + DHCP +
                        b"\x01\x04\xff\xff\xff\0\x03\x04" + ROUTER + b"\x06\x04" + ROUTER +
                        b"\x33\x04\0\0\x0e\x10\xff")
-            answer = (b"\2" + body[1:16] + CLIENT + ROUTER + body[24:240] + options).ljust(300, b"\0")
+            answer = (b"\2" + body[1:16] + CLIENT + DHCP + body[24:240] + options).ljust(300, b"\0")
         elif dst == 53:
             assert frame[30:34] == ROUTER and body[12:] == b"\7example\3com\0\0\1\0\1"
             seen.add("dns")
@@ -155,7 +257,8 @@ def reply(frame, seen):
     pseudo = sender + CLIENT + struct.pack("!BBH", 0, proto, len(segment))
     segment = segment[:offset] + checksum(pseudo + segment) + segment[offset + 2:]
     ip = struct.pack("!BBHHHBBH", 0x45, 0, 20 + len(segment), 1, 0, 64, proto, 0) + sender + CLIENT
-    return guest + MAC + b"\x08\0" + ip[:10] + checksum(ip) + ip[12:] + segment
+    source_mac = DHCP_MAC if sender == DHCP else MAC
+    return guest + source_mac + b"\x08\0" + ip[:10] + checksum(ip) + ip[12:] + segment
 
 
 def serve(host):
@@ -174,9 +277,10 @@ def serve(host):
                 host.sendall(struct.pack("!I", len(answer)) + answer)
 
 
-def boot(tmp, net, pair=None):
-    code = os.getenv("OVMF_CODE", "/usr/share/OVMF/OVMF_CODE_4M.fd")
-    variables = os.getenv("OVMF_VARS", "/usr/share/OVMF/OVMF_VARS_4M.fd")
+def boot(tmp, net, pair=None, decline=False):
+    suffix = "_4M.fd" if Path("/usr/share/OVMF/OVMF_CODE_4M.fd").exists() else ".fd"
+    code = os.getenv("OVMF_CODE", "/usr/share/OVMF/OVMF_CODE" + suffix)
+    variables = os.getenv("OVMF_VARS", "/usr/share/OVMF/OVMF_VARS" + suffix)
     nvram = shutil.copyfile(variables, tmp / "vars.fd")
     args = ["qemu-system-x86_64", "-machine", "q35,accel=tcg", "-cpu", "max", "-m", "1024",
             "-display", "none", "-serial", "none", "-monitor", "none", "-no-reboot",
@@ -199,29 +303,58 @@ def boot(tmp, net, pair=None):
     # isa-debug-exit encodes the guest's status as (value << 1) | 1.
     assert proc.returncode == (35 if pair else 33), (proc.returncode, output, errors)
     if pair:
-        assert seen == {"discover", "request", "arp", "dns", "syn", "get"}, seen
+        expected = {"discover", "request"}
+        if not decline:
+            expected.update(("arp", "dns", "syn", "get"))
+        assert seen == expected, seen
     return output
 
 
-def test_client():
+def fetch_page(tmp, intel=False, probe_key=None):
+    nic = "e1000,netdev=n" + (",romfile=" if intel else "")
+    host, guest = socket.socketpair()
+    with host, guest:
+        page = boot(tmp, ["-netdev", f"socket,id=n,fd={guest.fileno()}",
+                          "-device", nic], (host, guest), decline=probe_key == "n")
+    assert "DHCP on e1000 (SNP)" in page and "IPv4     10.7.0.12" in page
+    assert "Gateway  10.7.0.1" in page and "DNS      10.7.0.1" in page
+    if probe_key:
+        assert page.count("Send unencrypted HTTP GET to http://example.com/") == 1, page
+        assert "Y to allow, any other key to cancel." in page, page
+        assert "Test page" not in page, page  # the diagnostic reports only status
+        result = "Action declined." if probe_key == "n" else "Public HTTP check returned 200 from example.com."
+        assert page.endswith(result + "\n"), page
+    else:
+        assert "HTTP 200" in page and page.endswith("example.com\nTest page")
+    if intel:
+        assert "Embedded Intel driver started.\n" in page
+
+
+def test_client(intel=False):
     with tempfile.TemporaryDirectory() as work:
         tmp = Path(work)
         build(tmp)
-        host, guest = socket.socketpair()
-        with host, guest:
-            page = boot(tmp, ["-netdev", f"socket,id=n,fd={guest.fileno()}",
-                              "-device", "e1000,netdev=n"], (host, guest))
-            assert "DHCP on e1000 (SNP)" in page and "IPv4     10.7.0.12" in page
-            assert "Gateway  10.7.0.1" in page and "DNS      10.7.0.1" in page
-            assert "HTTP 200" in page and page.endswith("example.com\nTest page")
+        fetch_page(tmp)
         restricted = boot(tmp, ["-netdev", "user,id=n,restrict=on", "-device", "e1000,netdev=n"])
         assert "IPv4     10.0.2.15" in restricted and "No default gateway" in restricted
         assert "No usable UEFI Ethernet" in boot(tmp, ["-nic", "none"])
         # A one-port hub has carrier but no DHCP server or uplink.
         silent = boot(tmp, ["-netdev", "hubport,id=n,hubid=1", "-device", "e1000,netdev=n"])
         assert "No IPv4 lease" in silent and "192.168.1.250" not in silent
+        if intel:
+            # Establish that firmware alone cannot supply SNP on this card.
+            control = boot(tmp, ["-netdev", "hubport,id=n,hubid=1", "-device", "e1000,netdev=n,romfile="])
+            assert "No usable UEFI Ethernet" in control, control
+            build(tmp / "intel", intel=True)
+            fetch_page(tmp / "intel", intel=True)
+        for key in ("n", "Y"):
+            case = tmp / f"probe-{key}"
+            build(case, intel=intel, probe_key=key)
+            fetch_page(case, intel=intel, probe_key=key)
 
 
 if __name__ == "__main__":
-    test_client()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--intel", action="store_true", help="also require the embedded Intel iPXE fallback")
+    test_client(parser.parse_args().intel)
     print("X570-E isolated Ethernet client tests passed")

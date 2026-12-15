@@ -1,97 +1,65 @@
-# X570-E UEFI desktop
+# llm.asm on the X570-E
 
-Select the USB's UEFI entry on the ROG Strix X570-E Gaming. The launcher starts **RTX PRO 5000 Blackwell 48 GB** offline chat automatically. There is no numbered menu, mode prompt or model fallback. The target needs a Ryzen 7 3700X, 32 GB DDR4, a keyboard and firmware that permits the unsigned EFI programs. No installed OS, network connection or CUDA installation is required.
+This UEFI build connects the [upstream desktop at db1c051](https://github.com/alesha-pro/llm.asm/tree/db1c05124aa4dfb250560f8518cd8adb46e703fe/00-engine/baremetal/os) to the GB202 M5 engine. The target is a Ryzen 7 3700X with 32 GB of DDR4, an RTX 3080 driving the monitor, and an RTX PRO 5000 Blackwell 48 GB running Qwen. It boots from USB without an installed operating system.
 
-![Offline desktop running the stopwatch in the Apps panel](workspace.png)
+![Original llm.asm HUD and chat in the scripted OVMF test](workspace.png)
 
-*Earlier desktop build running the stopwatch with a simulated keyboard, clock and display. The current header reads LOCAL because wired networking is optional.*
+*QEMU capture with scripted model replies, simulated VRAM and synthetic timing. The window manager, tool parser, USB filesystem operations and Tiny C runtime run in the test.*
 
 ## First boot
 
-1. For a newly built image, verify its checksum and write the raw disk image to a spare USB drive of at least 32 GB. Imaging erases the selected drive. An already prepared drive can boot as it is.
-2. For the dual-card setup, attach the monitor to the RTX 3080. Select the USB through the board's one-time UEFI boot picker. Firmware determines where preboot text appears. The desktop prefers a usable active UEFI Graphics Output Protocol (GOP) framebuffer on the 3080. It can also use another active framebuffer. Without a supported framebuffer, only text chat and file commands are available.
-3. Watch for `Selected offline chat.`, the 3080 check and `USB part 1/42` through `42/42`. Allow several minutes for the 22 GB read, checksum verification, GPU initialization and self-tests. The screen can pause during GPU initialization. Keep the boot drive connected.
-4. At the desktop, check **F1** for the active model, device role and effort. Ask a short question. Try **F2**, `/read notes.txt` with an existing text file and then “Summarize the attached file.” Try `/demo` to run the stopwatch.
+1. Connect the display to the RTX 3080. Check that firmware setup appears there. Connect the router to the [Intel I211-AT 1 Gb port](https://rog.asus.com/motherboards/rog-strix/rog-strix-x570-e-gaming-model/spec/). The Realtek RTL8125 2.5 Gb port requires a firmware Simple Network Protocol (SNP) driver.
+2. Start the USB's UEFI entry. The firmware must permit these unsigned EFI programs. The launcher enters `PRO5000.EFI` directly with no menu or automatic fallback. The 3080 payload remains separate. Chat works with the cable unplugged.
+3. Allow several minutes for 69 model parts, GPU initialization and the model self-test. Leave the USB connected. After the first part passes verification, the PRO initializes and the loader transfers the remaining parts. The desktop starts only after the full checksum matches.
+4. Use **F1** for the HUD, **F2** for apps, **F3** for the running app, **Tab** to switch focus, **Esc** to return to chat. Try `/stats` and `/help`. Use `/shutdown` for an orderly shutdown before removing the USB.
 
-This is experimental bare-metal software. The 35B model passed its checksum and self-test on the physical PRO 5000. The RTX 3080 supplied the desktop display. The new action interface and Ethernet client have been tested with simulated firmware and devices. A physical test of those features is still needed. A hardware or firmware failure can cause a stall or reset.
+The previous 35B Q4 build ran on the physical target and confirmed the 3080 display. The new Q8 model, larger context, Intel driver and desktop bridge still need verification on that board. This is experimental firmware. Use a dedicated drive.
 
-## What's implemented
+## What to test
 
-| Area | Behavior and remaining checks |
+| Action | Evidence to look for |
 | --- | --- |
-| Startup | `BOOTX64.EFI` starts `PRO5000.EFI` once. It never asks for a GPU or starts the wired API. The independent RTX 3080 image, small model and read-only probe remain on the drive. The direct launcher never selects them. |
-| Model | The default PRO build pins [Qwen3.5-35B-A3B Q4_K_M](https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/tree/bc014a17be43adabd7066b7a86075ff935c6a4e2). It needs one contiguous 22,016,023,168-byte host allocation before upload. Fragmentation can prevent this even on a 32 GB system. Allocation, read and hash errors stop startup and are reported. |
-| Reasoning | 16,384-token context. High effort allows up to 2,048 reasoning tokens, low up to 256, off skips reasoning. Answers have a separate cap of 2,048 tokens and 16,384 displayed bytes. Only the answer streams to the conversation. |
-| Desktop | Keyboard-driven chat with scrollback, GPU stats, USB preview, help and one Tiny C app panel. Requires an active RGBx or BGRx framebuffer at 800×600 or larger. This is a subset of the upstream desktop. |
-| USB access | Read-only previews on the boot volume, up to nine additional USB filesystems and ten other filesystems identified by firmware. Create new plain text documents on the boot USB only. No raw disk access, native shell or drivers for devices unseen by UEFI. |
-| Dual GPU | The model receives the 3080 detection and display status. The PRO handles inference. Concurrent compute and VRAM pooling are unsupported. The separate SM86 engine takes over after ExitBootServices, while the PRO engine depends on live UEFI services. Sharing work would need an Ampere driver and a scheduler compatible with the PRO runtime. |
+| Type `/net` | A live adapter, DHCP address, gateway and DNS server. A lease alone does not establish Internet access. |
+| Type `/net test` and approve with **Y** | A DNS lookup and plain HTTP GET to `http://example.com/`. A valid text reply produces `Public HTTP: 200 text response.` No public probe runs automatically. |
+| Ask “Use devices to show the PCI GPUs and the connected USB interfaces.” | A local `devices` result from the firmware. Check for both GPUs and actual USB IDs. |
+| Ask “Use usb_list to list the boot USB root.” | A real directory listing that includes `EFI`, `BMB` and the log. |
+| Ask “Use usb_save to create CHECK.TXT containing blue lantern 417.” | Confirm the displayed name. The boot USB receives a new text file. Existing names are refused. |
+| Type `/clear`, then ask “Use usb_read to tell me what is in /CHECK.TXT.” | After approval, the answer should contain the saved text in a fresh conversation. |
+| Ask “Create a Tiny C clock app and run it.” | The upstream compiler and app pane show the result. Apps and themes live in RAM for this boot. |
 
-## Using Qwen to operate the desktop
+The desktop starts with tools enabled. `/tools` toggles them. The original agent controls the theme, C apps, and Web UI. The hardware extension binds five local tools to the same dispatcher. `devices` reports UEFI, memory, display, PCI, USB and network state. `usb_list` and `usb_read` use firmware-visible filesystems. The boot volume is `/`, other USB volumes use `1:/` through `9:/`, and other readable volumes use `D0:/` through `D9:/`. Enumerate first. The read tool returns a text excerpt. `usb_save` can create a new 8.3 text file in the boot root. `http_get` reads bounded public IPv4 HTTP text responses. Reads of file contents, writes and outbound GETs require a fresh local **Y**.
 
-Ask in normal English. For example, try “List attached USB hardware with vendor and product IDs”, “Read 1:/notes.txt and summarize it”, “Switch to low reasoning effort”, “Launch the stopwatch” or “Create a text note called PLAN.TXT with three steps to organize my files”.
+These tools do not provide raw disk writes, arbitrary firmware control, TLS, a general browser, or drivers for every peripheral. Device discovery shows what firmware exposes. The 3080 supplies display and does not share inference. The HUD reports compute submissions and allocated VRAM. Unsupported sensors show N/A.
 
-The system prompt includes the local CPU, GPU roles, framebuffer, VRAM and effort. For a supported action, Qwen emits one `LOCAL` request. The desktop checks the completed reply, executes a recognized request and shows the actual result after `Local>`. Qwen then receives the result to answer the question. Only the original question and final answer go into conversation history. One action is allowed per turn. A model reply alone does not prove that a task ran. Use the keyboard equivalents below if the model misunderstands or only explains the steps.
+### LAN sharing
 
-**Access is on by default.** Qwen can inspect hardware, list files, read short text previews and operate the desktop without another keypress. `/access ask` prompts for model-initiated file reads. `/access off` disables model actions and drops the current attachment. Use `/new` to clear prior answers too. A model-initiated save or outbound HTTP request always shows the target and waits up to 60 seconds for **Y**. Use **N** or **Esc** to cancel. Review the actual target before approving. A URL can contain information from a conversation. Never approve an unfamiliar address or one containing personal or confidential information.
+Wired networking starts automatically. If firmware does not expose a suitable adapter, the image can bind its embedded [iPXE Intel EFI driver](build_intel.sh) to the Intel controller. It keeps firmware Boot Services active. `/net` retries after a link or DHCP failure. Check the Intel LAN controller is enabled in UEFI if the PCI scan cannot find it.
 
-The action interface cannot reflash firmware, control arbitrary PCI registers, execute native programs, replace boot files or format drives. Tiny C code runs within limited drawing and input APIs. Untrusted text may still influence the model. Disconnect sensitive drives that should never be read.
+The upstream Web UI and OpenAI-compatible HTTP server are off at boot. On a trusted LAN, `/lan on` enables port 8080 and displays the per-session token. `/lan off` closes it. LAN traffic is unencrypted. A remote request uses the single inference context and resets local chat history. Remote OS tools require separate `/httptools on` opt-in. Physical device, file and web-fetch tools stay local.
 
-## Wired Ethernet to a router
+## Model and memory
 
-Connect a cable to the motherboard's Intel I211 or Realtek RTL8125 port and a router providing IPv4 DHCP. The firmware needs to expose a compatible Simple Network Protocol (SNP) adapter. If none appears, check the firmware's network stack and onboard LAN settings. Continue booting from USB. No PXE server is required.
+The pinned [Qwen3.5-35B-A3B Q8_0 GGUF](https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/blob/bc014a17be43adabd7066b7a86075ff935c6a4e2/Qwen3.5-35B-A3B-Q8_0.gguf) is 36,903,139,968 bytes. Its SHA-256 is `3808866c016ab02b4adb26b873f7008a2cdd2c0704a39704050119ab0631db46`. The loader authenticates the first 512 MiB part before parsing, keeps a 16 MiB metadata and tokenizer prefix, and reuses a 512 MiB transfer window. All 69 parts from `BMB/Q00.GGU` to `BMB/Q68.GGU` feed one SHA-256 calculation. A missing part, wrong size, bad digest or failed DMA prevents inference.
 
-1. Type `/net` or ask “Check your wired network connection.” Look for an IPv4 address, gateway and DNS server. A DHCP lease proves local connectivity only.
-2. Try `/fetch http://example.com/` or ask “Fetch http://example.com/ and summarize its text.” A successful response shows `HTTP 200` with the host name and a short, unverified text excerpt. A site can require HTTPS or redirect, which this client rejects.
-3. Type `/disconnect` to stop the network. Use `/net` again to renew a stale lease. No network is started on boot and the desktop does not listen for incoming HTTP connections.
+The [model configuration](https://huggingface.co/Qwen/Qwen3.5-35B-A3B/blob/main/config.json) supports 262,144 positions. The larger context is gated by the pinned file and validated geometry. The host allocator test requests 44,197,478,400 bytes (41.16 GiB), including a 5 GiB FP16 KV cache. That excludes firmware, page tables and GPU driver reservations. Physical allocation and sustained long-context inference must be measured. Higher precision can lower throughput compared with the optimized Q4 expert kernels.
 
-The client supports **plain HTTP only** to a public IPv4 address on port 80. It uses the DHCP-provided DNS resolver for host names. A URL can contain a simple path and at most 400 ASCII characters. No HTTPS, automatic redirects, credentials, queries, compressed or chunked transfers, browser scripting, search engine or Wi-Fi. Text, HTML and JSON are treated as untrusted data. HTTP is unencrypted and unauthenticated. Do not use it for private data, software updates or accounts.
+The context covers conversation history, input, tools, reasoning and replies together. The original desktop keeps its input buffer, 16,384-token prompt staging buffer, ten tool steps and 12,288-token local generation budget per step. This Q8 build starts at high effort. Use `/effort off`, `/effort low`, `/effort high` or `/effort xhigh` before the first prompt in a fresh chat. The setting guides the model, with no guarantee of a particular reasoning length.
 
-## Keyboard and chat
+## Diagnostics
 
-| Key or command | Action |
-| --- | --- |
-| **F1** or `/gpu` | Show GPU, VRAM allocation, effort, recent token counts and speed. |
-| **F2** or `/usb` | Refresh filesystem slots and list the boot root. Slot 0 is the boot USB. |
-| `/system`, `/devices`, `/peripherals` | Inspect CPU and GPU state, PCI controllers and firmware-visible USB interfaces. One USB device can expose several interfaces. |
-| `/access on`, `/access ask`, `/access off` | Allow model actions, ask before opening a file, or disable model actions. |
-| `/net`, `/fetch http://example.com/`, `/disconnect` | Obtain a wired lease, attach an HTTP text excerpt, or shut down the adapter. |
-| `/ls D0:/` | List the first firmware-visible non-USB filesystem. D0 through D9 are UEFI slots, unrelated to Windows drive letters. |
-| `/save NOTES.TXT` | Save the last displayed answer to a new text file on the boot USB. Choose 1–8 letters, digits, hyphens or underscores followed by .TXT. |
-| `/ls BMB`, `/ls 1:/` | Attach a directory listing. Refresh with F2 after connecting another drive. |
-| `/read notes.txt`, `/read 1:/work/log.txt` | Attach a printable text preview, up to 2,048 bytes. Use root-relative ASCII paths. |
-| `/detach` | Drop the current attachment. Earlier answers remain in chat. |
-| `/new` or `/clear` | Clear visible chat, remembered turns and attachment. |
-| `/effort high`, `/effort low`, `/effort off` | Set the reasoning budget for subsequent questions. |
-| **F3** or `/help` | Show command help. |
-| `/demo` | Start a stopwatch. Space pauses it, L marks a lap and R resets it. |
-| `/run` | Compile and start the last answer as Tiny C. Review the code first. |
-| **F4**, `/stop` | Switch input between the app and chat. Type `/stop` in chat to end the app. |
-| **PgUp**, **PgDn** | Scroll chat history. |
-| **Esc**, `/exit` | Esc during generation stops a reply at a callback. At the prompt, Esc or /exit ends the session. |
+Start at the last `[2] Starting PRO5000.EFI` in `/PRO5000.LOG`. This historical marker still identifies the direct launch.
 
-Chat accepts up to 1,024 printable ASCII characters per prompt. Non-ASCII output is replaced with question marks. Up to eight previous turns fit in the history, subject to an 11,264-byte combined input budget. Manual previews persist until replaced or detached. Mentioning the word “USB” without an attachment includes a one-turn volume list and boot root. Manual web previews and file reads are capped at 2,048 bytes. Save accepts up to 16,384 ASCII bytes. A name that already exists is refused. As UEFI has no exclusive creation mode, this assumes the firmware session is the only writer. A failed write can leave a partial file.
+- Expect GPU ID `10de:2bb3`, subsystem device `204d`, memory decoding enabled and bus mastering off on entry. Check the 3080 PCI ID and `matched display 1`. The selected GOP range must be distinct from the PRO aperture.
+- Look for `M2 PASS`, `Streamed model SHA-256 MATCH`, actual context, KV, weights, pool and allocated VRAM, and `WM ready after startup turn`. An M5 error or missing milestone identifies where startup stopped.
+- Ethernet diagnostics separate driver loading, binding, link, DHCP, route and DNS availability. HTTP results are logged separately. Each tool entry gives elapsed milliseconds, the local or HTTP origin, a fixed tool name and its result. An `ok` means the handler succeeded. Check the created file or actual answer separately.
+- The logger appends to an existing file, flushes complete lines and stops at 64 MiB or on I/O error. Hardware IDs and firmware addresses can appear. Tool arguments, prompts, replies, file contents, URLs and remote access tokens are excluded from the tool trace. A missing log disables recording. A hard reset can lose the final messages.
 
-For an app, ask “Build and start a Tiny C app that draws a counter and increments it on each key.” If Qwen returns only code in a C block, type `/run` to try it. The interpreter limits execution and clips drawing to the app pane. Apps do not have filesystem, firmware or network APIs.
+## Build from source
 
-After 30 minutes idle or a manual exit the loader unloads GSP, displays diagnostic pages and can reset the system. Use the firmware's prompts to advance. A USB that stays first in the boot order can launch again.
-
-## Troubleshooting with PRO5000.LOG
-
-The launcher appends the historical `[2] Starting PRO5000.EFI` marker for compatibility. Start at the last marker. Look for these milestones in order.
-
-- The PCI and VRAM checks must find the [48 GB PRO 5000](https://www.nvidia.com/en-us/products/workstations/professional-desktop-gpus/rtx-pro-5000/) with device `10de:2bb3`, subsystem device `204d`. The loader checks GB202, usable VRAM and BAR1 coverage. It expects memory decoding enabled, bus mastering off at entry and a cold GPU. A 64 GiB aperture is separate from physical VRAM.
-- `RTX 3080 PCI ID` checks for `220610DE`, `221610DE` or `220A10DE` across the display handles. Zero means no recognized 3080. A nonzero ID with `matched display 0` means UEFI did not expose a usable display associated with that card. Check which monitor shows UEFI setup. The post-init desktop also reports its final choice.
-- A contiguous RAM error occurs before GPU startup. Otherwise the loader reads 42 pieces and checks their combined SHA-256. The last complete part helps locate a USB interruption. Wait for activity to stop and power off before removing the drive.
-- `event 0036 len 00000020 result 00000000` can be a valid 32-byte page-directory acknowledgement. Look next for `alloc class A06C`, `M2 ok`, M5 status and `Desktop active`. An M5 failure or a missing framebuffer message identifies a later stage.
-
-The logger only appends to the existing file on the boot volume. It flushes complete lines and full 4 KiB buffers and stops at 64 MiB or on an I/O failure. A hard reset can lose the last messages. A missing log disables logging. Create an empty `PRO5000.LOG` at the root to enable it again. Device addresses and firmware versions may appear. The desktop adds network success or failure stages and a session summary of replies, tool results, declined requests and interruptions. Typed messages, generated answers, app code, file paths, URLs and preview text are excluded.
-
-## Build on a separate x86-64 Linux machine
-
-Use Python 3.10 or later and a filesystem that supports large files. Allow 55 GB free for downloads, build files and the image. A complete QEMU test also needs room for a temporary copy of the image. Place TMPDIR on a filesystem with sufficient space.
+Use x86-64 Linux, Python 3.10+, a large-file filesystem and about 90 GB free for a fresh build. QEMU boot tests need extra space for a disposable image copy. The image builder writes a regular file. Writing a raw GPT image to a physical drive replaces that drive's contents. Use a dedicated 64 GB or larger drive.
 
 ```bash
-sudo apt-get install git make bash nasm binutils python3 gawk mtools gdisk curl zstd coreutils tar
+sudo apt-get install git build-essential bash nasm binutils python3 gawk mtools gdisk curl zstd coreutils tar perl liblzma-dev zlib1g-dev
 git clone https://github.com/HezhaKh/llm.asm.git
 cd llm.asm/00-engine/baremetal
 TMPDIR="$PWD" bash x570e/fetch.sh
@@ -100,23 +68,19 @@ make x570e-usb
 (cd build/x570e && sha256sum -c llm-asm-x570e.img.sha256)
 ```
 
-[fetch.sh](fetch.sh) checks pinned downloads for both models, four NVIDIA source files and the 610.43.02 driver archive. It extracts GSP without executing the installer. Review the terms for both models and [NVIDIA code](https://github.com/NVIDIA/open-gpu-kernel-modules/tree/610.43.02) before redistributing images.
+[fetch.sh](fetch.sh) verifies both model downloads and the pinned NVIDIA 610.43.02 inputs. It extracts firmware without running the NVIDIA installer. [build_intel.sh](build_intel.sh) builds a driver-only EFI image from a pinned iPXE source archive and saves the corresponding source and license beside the output. Review upstream licensing before distributing built images.
 
-The builder creates a GPT image with a FAT32 EFI partition in `build/x570e/llm-asm-x570e.img`. It never writes to physical media. Timestamps and GUIDs can make checksums differ between builds. The PRO GGUF SHA-256 is `3b46d1066bc91cc2d613e3bc22ce691dd77e6f0d33c9060690d24ce6de494375`. The loader verifies the whole model across `BMB/M00.GGU` to `BMB/M41.GGU`. The separate 3080 uses the [0.8B Q8_0 file](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/tree/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0) at `QWEN.GGU`.
-
-To change the PRO model, rebuild with `make x570e-usb PRO_GGUF=/path/to/model.gguf`. The media builder accepts complete Qwen3.5 or Qwen3.5 MoE GGUF v3 files up to 21 GiB. File format and size checks alone do not ensure that a tensor layout, quantization or tokenizer is supported.
-
-## Verification
-
-`make test-x570e` runs native tests for GPU and display selection, rendering, USB access, apps, model manifests, chat history, reasoning and cancellation. Building the image audits the EFI binaries. For QEMU, set `OVMF_CODE` and `OVMF_VARS` if your matching firmware files use different names.
+## Reproduce the tests
 
 ```bash
 sudo apt-get install qemu-system-x86 ovmf dosfstools xorriso
+make m5bridge-test
+python3 tests/test_x570e_m5_upload.py build/x570e/inputs/Qwen3.5-35B-A3B-Q8_0.gguf
+python3 tests/test_x570e_stream.py build/x570e/inputs/Qwen3.5-35B-A3B-Q8_0.gguf
 python3 tests/test_x570e_io.py
-python3 tests/test_x570e_client.py
-python3 tests/test_x570e_boot.py --direct --keys 22 --missing-log --low-ram --simulate-pro
-python3 tests/bmb_sim_suite.py --fw 610 --synth --jobs 2 \
-  --only s9-x570e s9-x570e-error s9-x570e-short s8-fault-26 x570e-vram x570e-bar s9
+python3 tests/test_x570e_client.py --intel
+python3 tests/test_x570e_os.py --screenshots build/x570e/screenshots
+python3 tests/test_x570e_boot.py --direct --os --intel --keys 22 --missing-log --low-ram --simulate-pro
 ```
 
-QEMU boots a disposable image with no keyboard input, checks repeated logging and tests a missing log. A 4 GiB VM checks the production allocation failure. For simulated GPU startup, the test splits the pinned 0.8B GGUF into two parts on the private copy and builds a test-only manifest. It exercises the real split-file loader, a simulated GSP error and M2 startup. A separate disposable test exercises save, overwrite refusal and file reads. The Ethernet test uses a private virtual network for DHCP, DNS, TCP and HTTP, including missing adapter, missing gateway and DHCP timeout cases. These tests do not exercise live Internet access or physical GPU inference.
+Set `OVMF_CODE` and `OVMF_VARS` if the matching firmware files have different paths. The client tests use a private network fixture. The desktop test boots OVMF with scripted tokens, checks file operations and app state, and captures the actual framebuffer. The graph and streaming tests exercise the production host code with simulated GPU operations. None of these tests prove physical inference speed, Internet reachability or the quality of model-generated tool calls.

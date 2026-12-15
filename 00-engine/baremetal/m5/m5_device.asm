@@ -37,6 +37,7 @@
 
 section .rodata
 bad_gpu: db 'GPU selection, initialization or VRAM allocation failed',10,0
+bad_upload: db 'GGUF weight upload failed before inference',10,0
 
 section .bss
 ctrl: resq 1
@@ -179,11 +180,31 @@ device_init:
     jmp .up_prog
 .up_prog_done:
 
-    ; Model weights in pure VRAM, uploaded in 16 MiB chunks via stage + DMA.
+    ; Allocate the complete tensor region in VRAM once. With M3E_UPLOAD
+    ; the firmware owns reading, verifying and copying the data to VRAM.
     mov rdi,[data_bytes]
     xor esi,esi
     call alloc_checked
     mov [weights],rax
+    mov r8,[rel env]
+    mov r8,[r8+M3E_UPLOAD]
+    test r8,r8
+    jz .resident
+    mov rdi,rax
+    mov rsi,[data_base]
+    sub rsi,[file_base]                 ; absolute GGUF offset, including padding
+    mov rdx,[data_bytes]
+    lea rcx,[rel stream_to_gpu]         ; synchronous uploader, splits at 16 MiB
+    mov rbx,rsp
+    and rsp,-16
+    call r8
+    mov rsp,rbx
+    test eax,eax
+    jz .upload_done
+    lea rdi,[bad_upload]
+    jmp fatal
+.resident:
+    ; Resident GGUFs use the existing 16 MiB staging buffer and DMA.
     mov r12,rax
     mov r13,[data_base]
     mov r14,[data_bytes]

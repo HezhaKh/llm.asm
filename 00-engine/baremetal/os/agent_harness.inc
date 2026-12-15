@@ -9,6 +9,11 @@
 ; ============================================================================
 
 %define AGENT_MAX_TOOL_STEPS    10
+%ifdef X570E_STREAM
+%define AGENT_INITIAL_EFFORT 2          ; high on the 35B Q8_0 / 256K desktop
+%else
+%define AGENT_INITIAL_EFFORT 1
+%endif
 %define AGENT_TOK_CAP           16384   ; 16384 * 4 = 64 KiB token buffer
 %define AGENT_TC_BUF_CAP        32768   ; 32 KiB raw <tool_call> payload
 %define AGENT_RESP_CAP          16384   ; 16 KiB tool JSON response
@@ -665,9 +670,16 @@ ag_append_apps_array:
     pop rbx
     ret
 
+%ifdef X570E_OS
+%include "x570e/tool_log.inc"
+%endif
+
 ; Helper: print concise colored [TOOL] status line in Left Chat when TUI active
 ; rdi=ok_flag (1=ok, 2=hot-reloaded, 0=err), rsi=err_zstr_or_0
 ag_log_tool_ui:
+%ifdef X570E_OS
+    call x570e_log_tool
+%endif
     push rbx
     push r12
     push r13
@@ -861,6 +873,17 @@ agent_exec_tool:
     test eax,eax
     jnz .t_patch_webui
 
+%ifdef X570E_OS
+    ; Physical devices, USB and HTTP requests are local desktop tools only.
+    ; Use the active stream sink: the display can still be up during LAN calls.
+    lea rax,[agent_tui_out_cb]
+    cmp [ag_out_cb],rax
+    jne .unknown
+    call x570e_exec_tool                ; CF=1: RDI advanced past the JSON result
+    jc .finish
+    lea rdi,[agent_tool_resp]
+.unknown:
+%endif
     lea rsi,[k_ar_unknown_tool]
     call http_buf_puts
     push rdi
@@ -975,7 +998,18 @@ agent_exec_tool:
     lea rsi,[k_io_gpu]
     call http_buf_puts
     mov eax,[hud_temp_c]
+%ifdef X570E_OS
+    cmp eax,-1
+    jne .io_temperature
+    lea rsi,[x570e_os_null]
+    call http_buf_puts
+    jmp .io_after_temperature
+.io_temperature:
+%endif
     call http_buf_u64
+%ifdef X570E_OS
+.io_after_temperature:
+%endif
     lea rsi,[k_io_vu]
     call http_buf_puts
     mov r12,[m1_usable_fb]
@@ -1008,6 +1042,11 @@ agent_exec_tool:
     lea rsi,[net_fmt_buf]
     call http_buf_puts
     lea rsi,[k_io_port]
+%ifdef X570E_OS
+    cmp byte [wm_lan],0
+    lea rax,[k_io_no_port]
+    cmove rsi,rax
+%endif
     call http_buf_puts
     call ag_append_apps_array
     lea rsi,[k_ar_al_end]
@@ -1729,7 +1768,7 @@ agent_run_steps:
     mov [rsp+40],r9d
     mov [ag_step_http],r9b
 
-    mov [ag_tot_prompt_toks],rdi
+    mov qword [ag_tot_prompt_toks],0
     mov qword [ag_tot_comp_toks],0
     mov qword [ag_final_tps10],0
     mov qword [ag_finish_reason],0
@@ -1767,6 +1806,16 @@ agent_run_steps:
     mov r12,[rsp+0]
     test r12,r12
     jz .fin_all
+    ; Check the complete framed turn before the first prefill chunk. A
+    ; generated token can always require one final commit into the cache.
+    mov rax,[q35_hud_metrics+HM_CTX_MAX]
+    sub rax,[q35_hud_metrics+HM_CTX_POS]
+    jbe .context_limit
+    cmp r12,rax
+    jae .context_limit
+    cmp r12,AGENT_TOK_CAP               ; a full staging buffer may lack closing tags
+    jae .context_limit
+    add [ag_tot_prompt_toks],r12
 
     mov dword [q35_hud_metrics+HM_INFERRING],1
     xor edi,edi
@@ -1910,19 +1959,27 @@ agent_run_steps:
     jae .step_len_lim
 
     ; Time ONLY the full 40-layer GPU decode step (excludes HUD blit & greedy_head)
+%ifdef X570E_OS
+    call hud_clock                      ; TSC converted to PM-compatible ticks
+%else
     mov dx,[timer_port]
     test dx,dx
     jz .no_t0
     in eax,dx
+%endif
     mov [rsp+24],eax
 .no_t0:
     mov edi,r13d
     call llm_hal_decode_step
     mov r13d,eax
+%ifdef X570E_OS
+    call hud_clock
+%else
     mov dx,[timer_port]
     test dx,dx
     jz .dec_lp
     in eax,dx
+%endif
     mov ecx,eax
     sub ecx,[rsp+24]
     and ecx,0xffffff
@@ -1962,6 +2019,11 @@ agent_run_steps:
     mov r14,rax                         ; resp_len
     jmp .inject_tr
 .step_cap_reply:
+%ifdef X570E_OS
+    xor edi,edi
+    lea rsi,[k_ar_step_limit]
+    call x570e_log_tool
+%endif
     mov byte [ag_step_tools],0
     lea rdi,[agent_tool_resp]
     lea r14,[rdi+AGENT_RESP_CAP-4]
@@ -1993,18 +2055,33 @@ agent_run_steps:
     lea rax,[agent_tool_resp]
     sub rdi,rax
     mov r14,rdi
+    jmp .inject_tr
 
+.context_limit:
+    ; Never split a tool result or replay the tool. Try one short notice
+    ; in the same conversation. If even that cannot fit, finish normally.
+    cmp qword [ag_tot_prompt_toks],0
+    je .len_lim_plain
+    cmp byte [ag_step_tools],0
+    je .len_lim_plain
+    mov byte [ag_step_tools],0
+    lea rsi,[k_ar_ctx_limit]
+    mov edx,K_AR_CTX_LIMIT_LEN
+    jmp .emit_tr
 .inject_tr:
-    ; Format <tool_response> tokens continuing directly in SAME KV cache!
-    mov rdi,[agent_fam_ptr]
+    ; The encoder caps input bytes at the remaining token slots. Reserve
+    ; space for the role and opening tags before handing it the JSON body.
+    cmp r14,AGENT_TOK_CAP-128
+    ja .context_limit
     lea rsi,[agent_tool_resp]
     mov rdx,r14
+.emit_tr:
+    mov rdi,[agent_fam_ptr]
     lea rcx,[agent_tok_ids]
     mov r8,AGENT_TOK_CAP
     movzx r9d,byte [agent_no_think]
     call chat_fam_emit_tool_resp
     mov [rsp+0],rax
-    add [ag_tot_prompt_toks],rax
     jmp .step_lp
 
 .step_len_lim:
@@ -2057,6 +2134,9 @@ agent_run_steps:
     ; If we hit max_toks while still inside <think>, close </think> in KV so next turn stays clean!
     cmp byte [ag_in_think],0
     je .llp_not_thk
+    mov rax,[q35_hud_metrics+HM_CTX_POS]
+    cmp rax,[q35_hud_metrics+HM_CTX_MAX]
+    jae .llp_not_thk
     mov edi,[llm_info_cur+LLM_INFO_TOK_THINK_E]
     test edi,edi
     jz .llp_not_thk
@@ -2156,15 +2236,7 @@ agent_run_tui_turn:
     mov r13d,esi                        ; max_toks
     mov r14d,edx                        ; tools_en
 
-    ; Auto-reset KV if within 2048 tokens of max_seq
-    mov rax,[q35_hud_metrics+HM_CTX_POS]
-    add rax,2048
-    cmp rax,[q35_hud_metrics+HM_CTX_MAX]
-    jb .ctx_ok
-    call llm_hal_reset
-    mov byte [agent_kv_started],0
-    mov byte [agent_need_im_end],0
-.ctx_ok:
+.format_prompt:
     lea rbx,[agent_tok_ids]             ; cur out_ids
     mov r15,AGENT_TOK_CAP               ; rem cap
 
@@ -2260,6 +2332,19 @@ agent_run_tui_turn:
     shr rbx,2                           ; total tokens to prefill
     test rbx,rbx
     jz .done
+    ; Keep the current prompt when rotating a full conversation. Measure
+    ; its encoded size first, then rebuild with the system turn on reset.
+    mov rax,[q35_hud_metrics+HM_CTX_POS]
+    test rax,rax
+    jz .prompt_ready
+    add rax,rbx
+    add rax,2048                        ; preserve the existing reply headroom
+    cmp rax,[q35_hud_metrics+HM_CTX_MAX]
+    jb .prompt_ready
+    call llm_hal_reset
+    mov byte [agent_kv_started],0
+    jmp .format_prompt
+.prompt_ready:
 
     ; Print dynamic model prefix "<ShortName>> " in accent color
     mov edi,CTAG_AI
@@ -2436,6 +2521,13 @@ agent_http_generate:
     mov rax,[ag_finish_reason]
     mov [rbx+HSTAT_FINISH],rax
 .ret:
+%ifdef X570E_OS
+    ; A LAN turn uses the same hardware context. Never append the next
+    ; local conversation to the last remote request.
+    call llm_hal_reset
+    mov byte [agent_kv_started],0
+    mov byte [agent_need_im_end],0
+%endif
     mov eax,1
     add rsp,32
     pop r15
@@ -2461,7 +2553,7 @@ os_main_run:
     call chat_fam_select
     mov [agent_fam_ptr],rax
 
-    mov byte [agent_effort],1           ; Default: reasoning ON at effort=low (/effort off|low|high|xhigh)
+    mov byte [agent_effort],AGENT_INITIAL_EFFORT
     mov byte [agent_no_think],0
     mov dword [q35_hud_metrics+HM_THINK_ON],1
     mov byte [agent_tools_on],1
@@ -2499,7 +2591,7 @@ os_main_run:
     call wm_chat_nl
 
     ; 5. Quick 1-prompt boot smoke test (raw mode + effort=off so boot is instant, then reset KV
-    ;    and restore default effort=low for interactive session!)
+    ;    and restore the profile default for the interactive session.)
     mov edi,CTAG_YOU
     call wm_chat_set_tag
     lea rdi,[k_os_you]
@@ -2518,12 +2610,16 @@ os_main_run:
     call llm_hal_reset
     mov byte [agent_kv_started],0
     mov byte [agent_need_im_end],0
-    mov byte [agent_effort],1
+    mov byte [agent_effort],AGENT_INITIAL_EFFORT
     mov byte [agent_no_think],0
     mov dword [q35_hud_metrics+HM_THINK_ON],1
     call wm_draw_chat_mode_chip
 
     ; 6. Interactive Split-Pane OS Event Loop!
+%ifdef X570E_OS
+    lea rdi,[wm_trace_ready]
+    call trace_puts
+%endif
 .os_lp:
     mov edi,CTAG_YOU
     call wm_chat_set_tag
@@ -2551,7 +2647,7 @@ os_main_run:
     call llm_hal_reset
     mov byte [agent_kv_started],0
     mov byte [agent_need_im_end],0
-    mov byte [agent_effort],1
+    mov byte [agent_effort],AGENT_INITIAL_EFFORT
     mov byte [agent_no_think],0
     mov dword [q35_hud_metrics+HM_THINK_ON],1
     mov byte [agent_tools_on],1
@@ -2853,6 +2949,14 @@ os_main_run:
     jmp .os_lp
 
 .chk_net:
+%ifdef X570E_OS
+    call wm_lan_command
+    test eax,eax
+    jnz .os_lp
+    call wm_net_probe
+    test eax,eax
+    jnz .os_lp
+%endif
     lea rdi,[agent_input_buf]
     lea rsi,[k_os_c_net]
     call tc_streq
@@ -2878,6 +2982,13 @@ os_main_run:
     jmp .os_lp
 
 .chk_shell:
+%ifdef X570E_OS
+    lea rdi,[agent_input_buf]
+    lea rsi,[x570e_os_exit]
+    call tc_streq
+    test eax,eax
+    jnz .os_exit
+%endif
     lea rdi,[agent_input_buf]
     lea rsi,[k_os_c_shell]
     call tc_streq
@@ -2908,6 +3019,11 @@ os_main_run:
     mov esi,12288
     movzx edx,byte [agent_tools_on]
     call agent_run_tui_turn
+%ifdef X570E_OS
+    lea rdi,[wm_trace_tokens]
+    mov rax,[ag_tot_comp_toks]
+    call wm_trace_value
+%endif
     jmp .os_lp
 
 .os_exit:

@@ -18,7 +18,16 @@
 %define M3E_FREE          80    ; rdi = address, rsi = bytes
 %define M3E_TSC_MS        88    ; TSC ticks per ms (qword)
 %define M3E_GENERATE      96    ; out: bm_http_generate(rdi = request, rsi = stats)
-%define M3E_SIZE          104
+; Optional M5 extensions. Leave all five zero for the resident, HTTP-only
+; engine. The OS session borrows the live blob frame until OS_RUN returns.
+%define M3E_HUD_METRICS   104   ; writable ui/tui_hud.inc metrics
+%define M3E_LLM_OPS       112   ; out: eight pointers as in hal/llm_ops.inc
+%define M3E_OS_RUN        120   ; x570e_os_run() -> eax=1 clean exit, 0 startup failure
+%define M3E_NET_POLL_RX   128   ; optional receive-only poll between prefill steps
+; If set, GGUF_BASE holds the first 16 MiB and GGUF_SIZE remains the full
+; file length. Return success only after checking the entire file's digest.
+%define M3E_UPLOAD        136   ; (VRAM VA, GGUF offset, bytes, stream_to_gpu) -> eax=0 success
+%define M3E_SIZE          144
 
 ; Blob file (m3/m3_blob.py): header, the image bytes from the link base,
 ; then one (offset, width) qword pair per absolute reference; the loader

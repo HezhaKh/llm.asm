@@ -53,6 +53,7 @@ class Media(unittest.TestCase):
             self.assertIn("%define X570E_PART_BYTES 536870912\n", flags)
 
     def test_part_boundaries(self):
+        self.assertEqual(media.part_count(36_903_139_968), 69)
         size = 22_016_023_168  # Qwen3.5-35B-A3B Q4_K_M
         self.assertEqual(media.part_count(size), 42)
         self.assertEqual(size % media.PART, 4_315_776)
@@ -78,7 +79,9 @@ class Media(unittest.TestCase):
             with self.assertRaises(ValueError):
                 media.check_model(self.small)
             self.assertEqual(media.check_model(self.small, True), 1 << 32)
-            f.truncate((21 << 30) + 1)
+            f.truncate(36_903_139_968)
+            self.assertEqual(media.check_model(self.small, True), 36_903_139_968)
+            f.truncate(36_903_139_969)
             with self.assertRaises(ValueError):
                 media.check_model(self.small, True)
 

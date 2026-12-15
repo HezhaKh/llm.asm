@@ -7,6 +7,11 @@ ethernet_status:
     cmp byte [m3b_net_up],1
     je .check
     call net_stack_init
+%ifdef X570E_INTEL
+    push rax
+    call eth_intel_diagnose
+    pop rax
+%endif
     test eax,eax
     jz .no_snp
     mov byte [m3b_net_up],1
@@ -41,6 +46,12 @@ ethernet_status:
     cmp dword [net_gw],0
     je .no_route
     chat_add eth_lf
+%ifdef X570E_INTEL
+    cmp byte [eth_intel_started],1
+    jne .up
+    chat_add eth_intel_ready
+.up:
+%endif
     mov byte [eth_state],0
     mov eax,1
     jmp .return
@@ -59,10 +70,16 @@ ethernet_status:
 .no_snp:
     lea rdi,[chat_temp]
     chat_add eth_no_snp
+%ifdef X570E_INTEL
+    chat_add eth_intel_detail
+%endif
     jmp .fail
 .no_link:
     lea rdi,[chat_temp]
     chat_add eth_no_link
+%ifdef X570E_INTEL
+    chat_add eth_intel_port
+%endif
     jmp .fail
 .no_lease:
     lea rdi,[chat_temp]
@@ -88,6 +105,56 @@ ethernet_stop:
     mov dword [dns_server],0
     ret
 
+%ifdef X570E_INTEL
+; Only fixed startup stages and a firmware return code go into the trace.
+; The 64-byte buffer fits a single 32-character label and a 64-bit status.
+eth_intel_diagnose:
+    movzx eax,byte [eth_intel_stage]
+    cmp eax,8
+    ja .done
+    lea rsi,[eth_intel_labels]
+    movzx eax,byte [rsi+rax]
+    add rsi,rax
+    cmp byte [eth_intel_stage],8
+    jne .copy
+    cmp byte [eth_intel_started],1
+    jne .copy
+    lea rsi,[eth_intel_ready]
+.copy:
+    lea rdi,[eth_intel_detail]
+.next:
+    lodsb
+    test al,al
+    jz .status
+    stosb
+    jmp .next
+.status:
+    mov rdx,[eth_intel_status]
+    test rdx,rdx
+    jz .end
+    mov eax,'EFI '
+    stosd
+    mov ecx,16
+    lea rsi,[k_ns_hex]
+.hex:
+    rol rdx,4
+    mov eax,edx
+    and eax,15
+    mov al,[rsi+rax]
+    stosb
+    loop .hex
+    mov al,10
+    stosb
+.end:
+    mov byte [rdi],0
+%ifdef X570E_TRACE
+    lea rdi,[eth_intel_detail]
+    call trace_puts
+%endif
+.done:
+    ret
+%endif
+
 %macro ETHERNET_DATA 0
 eth_dhcp:        db 'DHCP on ',0
 eth_ip:          db 10,'IPv4     ',0
@@ -99,8 +166,34 @@ eth_route_error: db 10,'Offline. No default gateway.',10,0
 eth_no_snp:      db 'No usable UEFI Ethernet (SNP).',10,'Check UEFI Network Stack and',10,'the onboard LAN settings.',10,0
 eth_no_link:     db 'No Ethernet link.',10,'Check the cable and try again.',10,0
 eth_no_lease:    db 'No IPv4 lease from DHCP.',10,'Check the router and try again.',10,0
+%ifdef X570E_INTEL
+eth_intel_labels:
+    db .firmware-eth_intel_labels,.none-eth_intel_labels,.path-eth_intel_labels
+    db .load-eth_intel_labels,.start-eth_intel_labels,.bind-eth_intel_labels
+    db .snp-eth_intel_labels,.init-eth_intel_labels,.firmware-eth_intel_labels
+.none:     db 'No supported Intel NIC on PCI.',10,0
+.path:     db 'Intel driver path unavailable.',10,0
+.load:     db 'Intel driver load failed.',10,0
+.start:    db 'Intel driver start failed.',10,0
+.bind:     db 'Intel driver bind failed.',10,0
+.snp:      db 'No SNP after Intel driver bind.',10,0
+.init:     db 'SNP initialization failed.',10,0
+.firmware: db 'Firmware SNP initialized.',10,0
+eth_intel_ready: db 'Embedded Intel driver started.',10,0
+eth_intel_port: db 'Try the Intel 1G LAN port.',10,0
+align 16, db 0
+eth_intel_driver:
+    incbin "intel.efidrv"
+eth_intel_driver_end:
+%endif
 %endmacro
 
 %macro ETHERNET_BSS 0
 eth_state: resb 1
+%ifdef X570E_INTEL
+eth_intel_started: resb 1
+eth_intel_stage: resb 1
+eth_intel_status: resq 1
+eth_intel_detail: resb 64
+%endif
 %endmacro

@@ -79,6 +79,14 @@ web_fetch:
 .error:
     call web_error
 .out:
+%ifdef X570E_OS
+    ; These are fixed status strings, never the returned page or URL.
+    test eax,eax
+    jz .done_trace
+    lea rdi,[web_trace_ok]
+    call trace_puts
+.done_trace:
+%endif
     pop r14
     pop r13
     pop r12
@@ -112,6 +120,12 @@ web_copy:
     dec rdi
     ret
 web_error:
+%ifdef X570E_OS
+    mov rdi,rsi                          ; only a fixed web_err_* label
+    call trace_puts
+    lea rdi,[web_trace_lf]
+    call trace_puts
+%endif
     lea rdi,[web_result]
     call web_copy
     xor eax,eax
@@ -603,6 +617,10 @@ web_line:
     ret
 
 %macro WEB_DATA 0
+%ifdef X570E_OS
+web_trace_ok: db 'Public HTTP: 200 text response.',10,0
+web_trace_lf: db 10,0
+%endif
 web_scheme: db 'http://',0
 web_slash: db '/',0
 web_get: db 'GET ',0

@@ -56,6 +56,12 @@
 %include "net/tcp_layout.inc"
 %include "load/bm_model.inc"
 %include "manifest_defs.inc"
+%ifdef X570E_OS
+%define QWEN35_ENGINE
+%define X570E_APPS
+%include "hal/llm_ops.inc"
+%include "os/theme.inc"
+%endif
 %ifdef X570E
 %ifndef BM_M5
 %error "X570-E USB media use the M5 Qwen3.5 engine"
@@ -132,19 +138,14 @@ bm_engine_fetch:
     call puts
     call sha256_detect
 %ifdef X570E_LOCAL_MODEL
-    call x570e_mode
-    test eax,eax
-    jz .fail
-    cmp eax,1
-    jne .network
-    call net_calibrate_tsc              ; timing only, no NIC in console mode
-    jmp .load
-.network:
-%endif
+    call x570e_display_probe
+    call net_calibrate_tsc              ; DHCP is deferred until the OS starts
+%else
     call net_stack_init
     test eax,eax
     jz .fail
     mov byte [m3b_net_up],1
+%endif
 .load:
     call load_all
     cmp byte [load_all_ok],0
@@ -274,6 +275,9 @@ M3B_NS_ON
 %include "load/http_get.inc"
 %include "load/sha256.inc"
 %include "load/loader.inc"
+%ifdef X570E_STREAM
+%include "x570e/stream.inc"
+%endif
 
 ; No load/gguf_check.inc here: the engine blob runs the same parser
 ; at model load, and m3_run stops on its error. Keeping the parser's text

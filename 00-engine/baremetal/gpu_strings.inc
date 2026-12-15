@@ -9,7 +9,14 @@
 %ifndef GPU_STRINGS_INC
 %define GPU_STRINGS_INC
 
-%ifdef GPU_TARGET_AD10X
+%ifdef X570E_OS
+%define GPU_CARD     'RTX PRO 5000'
+%define GPU_CHIP     'GB202'
+%define GPU_ARCH     'Blackwell'
+%define GPU_SM       'SM120'
+%define GPU_COMPUTE  '0xCEC0'
+%define GPU_PCI_ID   '10de:2bb3'
+%elifdef GPU_TARGET_AD10X
 %define GPU_CARD     'RTX 4090'
 %define GPU_CHIP     'AD102'
 %define GPU_ARCH     'Ada'

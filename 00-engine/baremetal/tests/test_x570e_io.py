@@ -84,7 +84,8 @@ def build(tmp):
     test.write_text(src.replace(anchor, anchor + PROBE))
     subprocess.run(["nasm", "-Werror", "-f", "bin", "-Ibuild/bmb-fw-610/", "-Ibuild/x570e/",
                     "-I../kernels/sm86/dense/", "-DBMB_STEP=9", "-DBMB_FW=610", "-DBMB_ENGINE",
-                    "-DBM_M5", "-DX570E", "-DX570E_DIRECT", test, "-o", tmp / "BOOTX64.EFI"],
+                    "-DBM_M5", "-DX570E", "-DX570E_DIRECT", "-DX570E_OS",
+                    test, "-o", tmp / "BOOTX64.EFI"],
                    cwd=ROOT, check=True)
 
 

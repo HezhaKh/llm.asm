@@ -196,6 +196,12 @@
 %define PRO5000_FB_MIN (44 << 30)
 %ifdef BMB_ENGINE
 %define X570E_TRACE
+%ifndef X570E_OS
+%error "The X570-E M5 image uses the original OS. Define X570E_OS."
+%endif
+%ifndef X570E_DIRECT
+%error "The X570-E M5 image requires X570E_DIRECT."
+%endif
 %endif
 %endif
 %define NV_PMC_BOOT_0 0x000000
@@ -3136,6 +3142,12 @@ x1:
     call m3b_net_stop
 %endif
 %ifdef BMB_QUIET
+%ifdef X570E_OS
+    ; Explicit WM exit only, after normal GPU teardown. Keep diagnostic
+    ; replay on all early failures, including a failed OS startup.
+    cmp byte [wm_requested_exit],0
+    jne .reset
+%endif
     cmp byte [quiet],0
     je .loud
 %ifdef BMB_PROBE
@@ -3169,6 +3181,12 @@ x1:
     mov rax,[rax+ST_RUNTIME_SERVICES]
     mov rax,[rax+RT_RESET_SYSTEM]
     mov edi,RESET_COLD
+%ifdef X570E_OS
+    cmp byte [wm_requested_exit],2
+    jne .cold
+    mov edi,2                            ; EfiResetShutdown after GPU cleanup
+.cold:
+%endif
     xor esi,esi
     xor edx,edx
     xor ecx,ecx
@@ -3709,8 +3727,8 @@ allow_list:
     dd M2_DOORBELL,0,ALLOW_TOKEN        ; W12 usermode doorbell = a work-submit token GSP returned
 %endif
 allow_end:
-%ifmacro APPS_TABLE 0
-APPS_TABLE
+%ifdef X570E_OS
+X570E_OS_TABLES
 %endif
 
 ; sha256 pins of the seven media files (tests/bmb_blobs.py pins), read-only.
@@ -3853,7 +3871,7 @@ k_st_deny: db ' D',0
 k_st_pad: db '          ',0
 %ifdef X570E_TRACE
 TRACE_DATA
-k_trace_on: db 'Option 2 diagnostics to USB /PRO5000.LOG',10,0
+k_trace_on: db 'PRO 5000 diagnostics to USB /PRO5000.LOG',10,0
 k_trace_off: db 'USB logging unavailable. Continuing on screen.',10,0
 k_seen_gpu: db 'NVIDIA display PCI ',0
 k_seen_cmd: db ' command ',0
@@ -3864,7 +3882,7 @@ k_rev: db ' rev ',0
 k_sub: db ' sub ',0
 %ifdef X570E
 k_no_gpu: db 'X570-E: no accessible RTX PRO 5000 Blackwell 48 GB (10de:2bb3, subdevice 204d).',10
-    db 'Use option 3 to check the PCI IDs, command and BAR sizes.',10,0
+    db 'Check PCI IDs, memory decoding and BAR sizes in the diagnostics.',10,0
 k_no_command: db 'PRO 5000 detected. UEFI could not read its PCI command.',10,0
 k_no_decode: db 'PRO 5000 detected. PCI memory decoding is off. Command ',0
 k_no_boot42: db 'PRO 5000 detected. BAR0 did not return a GB20x ID. BOOT_42 ',0
@@ -4237,7 +4255,8 @@ M3B_BSS
 %endif
 %ifdef X570E_TRACE
 TRACE_BSS
-X570E_CHAT_BSS
+X570E_OS_BSS
+X570E_TOOLS_BSS
 %endif
 reserve_align 4096
 virtual_end:

@@ -26,7 +26,11 @@ env_report:
     call .pool_size
 
     chat_add env_display
+%ifdef X570E_OS
+    cmp qword [desk_fb],0
+%else
     cmp byte [desk_active],0
+%endif
     je .console
     mov eax,[desk_w]
     call chat_uint

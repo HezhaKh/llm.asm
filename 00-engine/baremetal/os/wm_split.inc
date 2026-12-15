@@ -503,6 +503,10 @@ wm_draw_topbar:
     ; Line 1 (y=11): "GPU 47C P0 | 23/24G | 215.4 t/s"
     lea rdi,[wm_str_buf]
     lea r14,[rdi+60]
+%ifdef X570E_OS
+    lea rsi,[hud_top_label]
+    call http_buf_puts
+%else
     lea rsi,[k_tb_gpu]
     call http_buf_puts
     mov eax,[hud_temp_c]
@@ -511,6 +515,7 @@ wm_draw_topbar:
     call http_buf_puts
     mov eax,[hud_pstate_num]
     call http_buf_u64
+%endif
     lea rsi,[k_tb_bar]
     call http_buf_puts
     ; VRAM used / total GiB (rounded)
@@ -566,6 +571,10 @@ wm_draw_topbar:
     pop rdi
     lea rsi,[net_fmt_buf]
     call http_buf_puts
+%ifdef X570E_OS
+    cmp byte [wm_lan],1
+    jne .tb_ctx
+%endif
     lea rsi,[k_tb_8080]
     call http_buf_puts
     jmp .tb_ctx
@@ -1063,6 +1072,14 @@ wm_render_right_pane:
     pop rbx
     lea rdi,[wm_str_buf]
     lea r14,[rdi+56]
+%ifdef X570E_OS
+    cmp byte [wm_lan],1
+    je .web_url
+    lea rsi,[k_web_offline]
+    call http_buf_puts
+    jmp .web_done
+.web_url:
+%endif
     lea rsi,[k_web_app_url0]
     call http_buf_puts
     push rdi
@@ -1076,6 +1093,7 @@ wm_render_right_pane:
     call http_buf_puts
     mov rsi,rbx
     call http_buf_puts
+.web_done:
     mov byte [rdi],0
     mov edi,APP_CANVAS_X+24
     mov esi,APP_CANVAS_Y+88
@@ -1983,7 +2001,11 @@ tc_os_call:
     call net_now_ms
     jmp .ret
 .do_temp:
+%ifdef X570E_OS
+    movsxd rax,dword [hud_temp_c]       ; -1 when the sensor is unavailable
+%else
     mov eax,[hud_temp_c]
+%endif
     jmp .ret
 .do_vused:
     mov rax,[m1_usable_fb]
