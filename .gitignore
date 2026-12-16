@@ -10,6 +10,7 @@
 *.r1m
 *.sqlite*
 build/
+!linux-ssd/build/
 00-engine/bin/
 runs/
 models/

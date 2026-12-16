@@ -1,3 +1,5 @@
+> **[Install Ubuntu and Qwen on an SSD](linux-ssd/README.md)** · The X570-E installer boots from USB and puts Ubuntu 24.04 LTS, NVIDIA drivers, the native SM120 engine and Qwen3.5 35B Q8_0 on a dedicated SSD. Log in for local chat, Linux tools and Bash.
+
 > **[X570-E UEFI build and test guide](00-engine/baremetal/x570e/README.md)** · This fork connects the upstream desktop to the RTX PRO 5000 Blackwell 48 GB engine. It streams Qwen3.5-35B-A3B Q8_0 from USB, with the RTX 3080 preferred for display. The benchmarks below describe upstream hardware.
 
 <div align="center">

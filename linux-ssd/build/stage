@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+src=$(cd "$(dirname "$0")/.." && pwd)
+root=$(realpath -e "$1")
+[[ $EUID = 0 && "$root" != / && -f "$root/.llm-build" ]]
+bash "$src/engine/build.sh" "$root"
+install -Dm755 "$src/chat/qwen.py" "$root/usr/local/bin/qwen"
+install -Dm755 "$src/chat/llm-status" "$root/usr/local/bin/llm-status"
+install -d "$root/usr/local/lib/llm-installer"
+install -m644 "$src"/installer/*.py "$root/usr/local/lib/llm-installer/"
+install -m644 "$src"/installer/llm-install.{service,target} "$root/etc/systemd/system/"
+install -m700 "$src/build/configure" "$root/tmp/configure"
+bash "$src/build/in-root" "$root" /bin/bash /tmp/configure

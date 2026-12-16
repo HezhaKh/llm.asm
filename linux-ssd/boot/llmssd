@@ -1,0 +1,60 @@
+#!/bin/sh
+# Sourced by Ubuntu initramfs-tools when the EFI loader sets boot=llmssd.
+# Never start local or NFS disk discovery, swap resume or repairs.
+mount_top() { :; }
+mount_premount() { :; }
+mount_bottom() { :; }
+
+media_error() {
+    echo "llm.asm installer stopped. $*" >&2
+    echo "No installation was started. Check the USB drive and reboot." >&2
+    while :; do sleep 300; done
+}
+
+mountroot() {
+    # GRUB gets the filesystem UUID from the volume it booted. The UUID
+    # follows the chosen stick regardless of USB port or disk enumeration.
+    volume=
+    # Kernel arguments are space-separated words on one line.
+    # shellcheck disable=SC2013
+    for arg in $(cat /proc/cmdline); do
+        case "$arg" in llm.volume=*) volume=${arg#llm.volume=} ;; esac
+    done
+    volume=$(printf '%s' "$volume" | tr 'a-f' 'A-F')
+    case "$volume" in
+        ????-????) ;;
+        *) media_error 'No installer volume ID.' ;;
+    esac
+    case "$volume" in *[!A-F0-9-]*) media_error 'Invalid volume ID.' ;; esac
+    src=/dev/disk/by-uuid/$volume
+    echo "Finding the installer USB..."
+    left=45
+    while [ ! -b "$src" ]; do
+        [ "$left" -gt 0 ] || media_error 'USB did not appear within 45 seconds.'
+        sleep 1
+        left=$((left-1))
+    done
+
+    # initramfs-tools moves all of /run under the final root after mountroot.
+    media=/run/llm-media
+    mkdir -p "$media" || media_error 'Cannot prepare USB directory.'
+    mount -t vfat -o ro,nosuid,nodev,noexec "$src" "$media" ||
+        media_error 'Cannot mount installer FAT32 partition read-only.'
+    expected='@ROOT_SHA256@'
+    image=$media/LINUX/system.squashfs
+    [ -s "$image" ] || media_error 'Missing Linux image.'
+    [ "$(cat "$media/LINUX/medium.id")" = "$expected" ] ||
+        media_error 'Missing or mismatched installer files.'
+    echo "Checking the Linux image on USB..."
+    hash=$(sha256sum "$image") || media_error 'Cannot read Linux image.'
+    [ "${hash%% *}" = "$expected" ] || media_error 'Corrupt Linux image.'
+    # Run from RAM so systemd can unmount the read-only USB at poweroff.
+    # The 35B parts stay on FAT32 and are streamed directly to the SSD.
+    echo "Loading the Ubuntu installer into RAM..."
+    mount -t tmpfs -o mode=0755,size=4G tmpfs "${rootmnt:?}" ||
+        media_error 'Cannot allocate temporary storage.'
+    unsquashfs -f -no-progress -d "$rootmnt" "$image" ||
+        media_error 'Cannot unpack the Linux installer.'
+    [ -x "$rootmnt/usr/lib/systemd/systemd" ] || media_error 'Missing systemd in Linux image.'
+    echo "Linux image verified. Starting the installer..."
+}

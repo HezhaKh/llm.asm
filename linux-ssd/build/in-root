@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Execute a command in a private Ubuntu build tree without host disk devices.
+set -euo pipefail
+if [[ ${1:-} != --private ]]; then
+    exec unshare --mount --propagation private bash "$0" --private "$@"
+fi
+shift
+root=$(realpath -e "$1")
+shift
+[[ "$root" != / && -f "$root/.llm-build" && -d "$root/var/lib/dpkg" ]]
+mount -t proc proc "$root/proc"
+mount --bind /sys "$root/sys"
+mount -o remount,bind,ro "$root/sys"
+mount -t tmpfs tmpfs "$root/dev"
+for node in null zero random urandom tty full; do
+    touch "$root/dev/$node"
+    mount --bind "/dev/$node" "$root/dev/$node"
+done
+mkdir -p "$root/dev/pts" "$root/dev/shm"
+mount -t devpts -o newinstance,ptmxmode=0666,mode=0620 devpts "$root/dev/pts"
+ln -s pts/ptmx "$root/dev/ptmx"
+ln -s /proc/self/fd "$root/dev/fd"
+ln -s /proc/self/fd/0 "$root/dev/stdin"
+ln -s /proc/self/fd/1 "$root/dev/stdout"
+ln -s /proc/self/fd/2 "$root/dev/stderr"
+mount -t tmpfs tmpfs "$root/run"
+exec chroot "$root" /usr/bin/env -i HOME=/root TERM=dumb LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin DEBIAN_FRONTEND=noninteractive "$@"

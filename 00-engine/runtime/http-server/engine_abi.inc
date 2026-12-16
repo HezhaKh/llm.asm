@@ -14,5 +14,10 @@
 %define ABI_END    0x1103       ; empty (model EOS)
 %define ABI_ACK    0x1104       ; empty
 %define ABI_ERROR  0x1105       ; empty (recoverable request error, context closed)
+%ifdef X570E_LINUX_Q8
+%include "x570e_linux.inc"
+%define ABI_MAX_PROMPT X570E_PROMPT
+%else
 %define ABI_MAX_PROMPT 131072
+%endif
 %define ABI_MAX_PIECE 4096

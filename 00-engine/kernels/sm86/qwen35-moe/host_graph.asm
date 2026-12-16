@@ -326,7 +326,38 @@ graph_init:
     RANGE hkey,1,32
     RANGE hvalue,1,64
     RANGE rope_dim,2,256
+%ifdef X570E_LINUX_Q8
+    ; Match the validated M5 profile for Qwen3.5-35B-A3B Q8_0. At native
+    ; length each K or V cache is 262144 * 2 * 256 * 2 = 256 MiB.
+    %include "x570e_linux.inc"
+    RANGE max_seq,1,X570E_CONTEXT
+    mov rax,[file_end]
+    sub rax,[file_base]
+    mov rcx,36903139968
+    cmp rax,rcx
+    jne bad_shape
+    cmp byte [kv_half],1
+    jne bad_shape
+    cmp qword [recurrent_flags],0
+    jne bad_shape
+    PARAM temp,'context_length'
+    RANGE temp,X570E_CONTEXT,X570E_CONTEXT
+    RANGE nlayer,40,40
+    RANGE interval,4,4
+    RANGE dim,2048,2048
+    RANGE nhead,16,16
+    RANGE nkv,2,2
+    RANGE hdim,256,256
+    RANGE rope_dim,64,64
+    RANGE hkey,16,16
+    RANGE hvalue,32,32
+    RANGE experts,256,256
+    RANGE topk,8,8
+    RANGE ffwidth,512,512
+    RANGE sharedwidth,512,512
+%else
     RANGE max_seq,1,65536
+%endif
 %ifdef M3E_UPLOAD
     ; M5 can select a larger validated native context for the streamed model.
     call m5_stream_context

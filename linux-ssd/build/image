@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Run on x86-64 Ubuntu in an isolated build VM. Writes files, never a disk.
+set -euo pipefail
+if [[ $# != 1 || $EUID != 0 || $(uname -m) != x86_64 ]]; then
+    echo 'Usage: sudo bash linux-ssd/build/image NEW_WORK_DIRECTORY' >&2
+    exit 2
+fi
+src=$(cd "$(dirname "$0")/.." && pwd)
+work=$(realpath -m -- "$1")
+mkdir -m700 -- "$work"
+root=$work/rootfs
+archive=ubuntu-base-24.04.5-base-amd64.tar.gz
+sha=e77b6f10c2590cef872b33ee9f635a0e3fd1f57fb074c0e52b5c7f56147a0c86
+cd "$work"
+curl --fail --location --retry 3 --output "$archive" \
+    "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/$archive"
+echo "$sha  $archive" | sha256sum --check
+mkdir "$root"
+tar -xzpf "$archive" --numeric-owner -C "$root"
+touch "$root/.llm-build"
+cp --remove-destination /etc/resolv.conf "$root/etc/resolv.conf"
+install -m700 "$src/build/packages" "$root/tmp/packages"
+bash "$src/build/in-root" "$root" /bin/bash /tmp/packages
+bash "$src/build/stage" "$root"
+bash "$src/build/pack" "$root" "$work/media"

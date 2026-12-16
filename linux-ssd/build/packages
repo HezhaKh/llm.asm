@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# This script runs only in an isolated Ubuntu Base chroot.
+set -euo pipefail
+test -f /.llm-build
+# The resolved post-install script redirects /etc/resolv.conf before the
+# NVIDIA package transaction. No daemon runs in this isolated build root.
+mkdir -p /run/systemd/resolve
+cp /etc/resolv.conf /run/systemd/resolve/stub-resolv.conf
+printf '#!/bin/sh\nexit 101\n' >/usr/sbin/policy-rc.d
+chmod 755 /usr/sbin/policy-rc.d
+printf 'Acquire::Retries "5";\nAcquire::Languages "none";\nDpkg::Options { "--force-unsafe-io"; };\n' >/etc/apt/apt.conf.d/99llm-build
+apt-get update -o APT::Update::Error-Mode=any
+apt-get -y --no-install-recommends dist-upgrade
+apt-get -y --no-install-recommends install \
+    ubuntu-minimal systemd-sysv systemd-resolved systemd-timesyncd dbus udev sudo \
+    linux-image-generic linux-firmware amd64-microcode linux-modules-nvidia-580-open-generic \
+    initramfs-tools busybox-initramfs grub-efi-amd64-bin grub2-common efibootmgr \
+    python3 python3-venv python3-pip ca-certificates locales kbd console-setup-linux \
+    bash-completion vim-tiny nano less git curl wget jq file man-db openssh-client tzdata \
+    network-manager ethtool netplan.io iproute2 iputils-ping dnsutils wpasupplicant rfkill \
+    usbutils pciutils htop lsof strace procps psmisc kmod dmidecode lm-sensors \
+    util-linux gdisk parted dosfstools e2fsprogs nvme-cli smartmontools ntfs-3g exfatprogs \
+    squashfs-tools zstd gzip xz-utils unzip zip gcc g++ libc6-dev nasm make binutils udisks2
+apt-get -y --no-install-recommends install nvidia-headless-no-dkms-580-open nvidia-utils-580 nvidia-modprobe
+apt-get check
+dpkg --audit
+kernel=$(find /lib/modules/ -maxdepth 1 -type d -name '*-generic' -printf '%f\n' | sort -V | tail -1)
+test -n "$kernel"
+for module in igb r8169 nvidia nvidia_uvm nvidia_drm; do
+    modinfo -k "$kernel" -F filename "$module"
+done
+modinfo -k "$kernel" -F version nvidia
+dpkg-query -W 'linux-image-*' 'linux-modules-nvidia-*' 'nvidia-utils-*'
+apt-get clean
+rm -f /usr/sbin/policy-rc.d /etc/apt/apt.conf.d/99llm-build

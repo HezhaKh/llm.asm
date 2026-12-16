@@ -1,0 +1,22 @@
+# Installer-only boot media, storage and keyboards. Load dependencies via kmod.
+vfat
+nls_cp437
+nls_iso8859_1
+nls_utf8
+ext4
+xhci_pci
+ehci_pci
+ohci_pci
+usb_storage
+uas
+sd_mod
+ahci
+nvme
+virtio_pci
+virtio_blk
+virtio_scsi
+usbhid
+hid_generic
+hid_logitech_dj
+hid_logitech_hidpp
+atkbd

@@ -1,0 +1,7 @@
+#!/bin/sh
+set -e
+case "$1" in prereqs) exit 0 ;; esac
+# shellcheck source=/dev/null
+. /usr/share/initramfs-tools/hook-functions
+copy_exec /usr/bin/unsquashfs
+copy_exec /usr/bin/sha256sum

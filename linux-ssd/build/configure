@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Configure the image only, inside the isolated build chroot.
+set -euo pipefail
+test -f /.llm-build
+test -e /opt/llm-asm/engine/qwen35
+apt-get check
+test -z "$(dpkg --audit)"
+for name in video render plugdev netdev; do groupadd -f "$name"; done
+if ! id llm-asm &>/dev/null; then
+    useradd --system --user-group --groups video,render --no-create-home \
+        --home-dir /var/lib/llm-asm --shell /usr/sbin/nologin llm-asm
+fi
+install -d -m 755 /var/lib/llm-asm/models /boot/efi /mnt/llm-target
+passwd -l root
+echo llm-x570 >/etc/hostname
+cat >/etc/hosts <<'EOF'
+127.0.0.1 localhost
+127.0.1.1 llm-x570
+::1 localhost ip6-localhost ip6-loopback
+ff02::1 ip6-allnodes
+ff02::2 ip6-allrouters
+EOF
+: >/etc/fstab
+echo LANG=C.UTF-8 >/etc/default/locale
+cat >/etc/default/grub <<'EOF'
+GRUB_DEFAULT=0
+GRUB_TIMEOUT=1
+GRUB_TIMEOUT_STYLE=hidden
+GRUB_DISTRIBUTOR=Ubuntu
+GRUB_CMDLINE_LINUX_DEFAULT="quiet"
+GRUB_CMDLINE_LINUX=""
+GRUB_DISABLE_OS_PROBER=true
+EOF
+cat >/etc/motd <<'EOF'
+
+  llm.asm   /   Ubuntu LTS   /   Qwen3.5 35B
+  Run qwen for chat, llm-status for diagnostics or nmtui for networking.
+  The model can take a few minutes to load on the RTX PRO 5000.
+
+EOF
+# Ubuntu NetworkManager creates a DHCP connection for each wired interface.
+printf 'network:\n  version: 2\n  renderer: NetworkManager\n' >/etc/netplan/01-network-manager.yaml
+chmod 600 /etc/netplan/01-network-manager.yaml
+ln -sfn ../run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+rm -f /etc/.resolv.conf.systemd-resolved.bak
+systemctl enable NetworkManager systemd-resolved systemd-timesyncd llm-asm.service
+systemctl disable NetworkManager-wait-online.service
+systemctl set-default multi-user.target
+systemd-analyze verify llm-install.service llm-install.target llm-asm.service
+echo RESUME=none >/etc/initramfs-tools/conf.d/resume
+update-initramfs -u -k all
+rm -f /usr/sbin/policy-rc.d /etc/apt/apt.conf.d/99llm-build /tmp/packages /tmp/configure
+apt-get clean
+find /var/lib/apt/lists /var/log -type f -delete
+rm -f /var/lib/systemd/random-seed /var/lib/dbus/machine-id
+: >/etc/machine-id
+ln -s /etc/machine-id /var/lib/dbus/machine-id

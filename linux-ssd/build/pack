@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+src=$(cd "$(dirname "$0")/.." && pwd)
+root=$(realpath -e "$1")
+out=$(realpath -m "$2")
+[[ $EUID = 0 && "$root" != / && -f "$root/.llm-build" && "$out" != "$root"/* ]]
+[[ -L "$root/etc/resolv.conf" && ! -s "$root/etc/machine-id" && ! -e "$root/tmp/packages" ]]
+[[ ! -e "$root/etc/.resolv.conf.systemd-resolved.bak" ]]
+[[ -x "$root/usr/bin/udisksctl" && -x "$root/usr/local/bin/qwen" && -x "$root/usr/bin/nvidia-smi" ]]
+cmp "$src/installer/model.py" "$root/usr/local/lib/llm-installer/model.py"
+cmp "$src/installer/install.py" "$root/usr/local/lib/llm-installer/install.py"
+cmp "$src/chat/qwen.py" "$root/usr/local/bin/qwen"
+mkdir "$out"
+mkdir "$out/LINUX"
+mksquashfs "$root" "$out/LINUX/system.squashfs" -noappend -no-progress \
+    -comp zstd -Xcompression-level 3 -b 256K -e .llm-build
+bash "$src/boot/build.sh" "$root" "$out"
+cd "$out"
+sha256sum EFI/BOOT/BOOTX64.EFI LINUX/* >SHA256SUMS
+sha256sum -c SHA256SUMS

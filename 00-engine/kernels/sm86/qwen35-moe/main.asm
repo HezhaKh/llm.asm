@@ -8,6 +8,9 @@ extern gpu_init,gpu_alloc,gpu_fill_qmd_base,gpu_submit_compute,gpu_wait_u64,gpu_
 extern gpu_qmd_to_v5
 %endif
 extern sys_openat_ro,sys_close,sys_fstat,sys_mmap_file,sys_write_all
+%ifdef X570E_LINUX_Q8
+extern write_cstr
+%endif
 extern write_f64_2dp,parse_f32,exp_f64
 extern sys_write_str,sys_print_u64,str_eq,str_len,parse_u64,sys_clock_ns
 extern sass_begin,sass_end
@@ -163,6 +166,9 @@ gpu_opt: db '--gpu',0
 inspect_opt: db '--inspect',0
 upload_opt: db '--upload',0
 uploaded: db 'VRAM upload complete',10,0
+%ifdef X570E_LINUX_Q8
+resident: db 'Qwen3.5-35B-A3B Q8_0 upload and FP16 KV allocation complete',10,0
+%endif
 tensor_msg: db 'tensor count = ',0
 token_opt: db '--token',0
 chunk_opt: db '--prefill-chunk',0
@@ -419,6 +425,11 @@ _start:
 .allocate:
     call init_sampling
     call graph_alloc
+%ifdef X570E_LINUX_Q8
+    mov edi,2
+    lea rsi,[resident]
+    call write_cstr
+%endif
     cmp byte [dump_mode],1
     je dump_logits
     cmp byte [bench_mode],1
@@ -482,7 +493,14 @@ number_limited:
 usage_error:
     lea rdi,[usage]
 fatal:
+%ifdef X570E_LINUX_Q8
+    ; stdout is the engine pipe. Keep startup failures in the journal.
+    mov rsi,rdi
+    mov edi,2
+    call write_cstr
+%else
     call sys_write_str
+%endif
     mov edi,1
     mov eax,231
     syscall

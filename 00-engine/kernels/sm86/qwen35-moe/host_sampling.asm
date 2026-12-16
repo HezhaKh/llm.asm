@@ -12,7 +12,11 @@ rng_state:      resq 1
 sample_heap:    resq 262144
 sample_mass:    resq 262144
 sample_ids:     resd 262144
+%ifdef X570E_LINUX_Q8
+sample_history: resd X570E_CONTEXT
+%else
 sample_history: resd 65536
+%endif
 sample_seen:    resd 8192
 alignb 64
 sample_logit_buf: resd 262144           ; host-RAM copy of the logits (see sample_logits)

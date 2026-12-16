@@ -1,0 +1,28 @@
+[Unit]
+Description=Local llm.asm Qwen3.5-35B-A3B on RTX PRO 5000
+After=systemd-modules-load.service
+RequiresMountsFor=/var/lib/llm-asm/models
+StartLimitIntervalSec=300
+StartLimitBurst=6
+
+[Service]
+Type=simple
+User=llm-asm
+Group=llm-asm
+SupplementaryGroups=video render
+WorkingDirectory=/opt/llm-asm/engine
+ExecStartPre=+/usr/bin/nvidia-modprobe -c 255 -c 0 -c 1
+ExecStartPre=+/usr/bin/nvidia-modprobe -u -c 0
+ExecStart=/usr/bin/python3 -I -B /opt/llm-asm/engine/launch.py
+Restart=on-failure
+RestartSec=15
+LimitMEMLOCK=infinity
+LimitCORE=0
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

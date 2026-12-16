@@ -1,0 +1,17 @@
+#!/bin/bash
+printf '\n== Linux and storage ==\n'
+uname -r
+df -h /
+free -h
+printf '\n== Network ==\n'
+nmcli device status
+ip -brief address
+ip route show default
+printf '\n== NVIDIA ==\n'
+timeout 15 nvidia-smi --query-gpu=name,pci.bus_id,memory.used,memory.total,display_active --format=csv
+printf '\n== Qwen service ==\n'
+systemctl --no-pager --full status llm-asm.service
+journalctl --no-pager -b -n 20 -u llm-asm
+printf '\nLocal listener (model loading may still be in progress)\n'
+curl --noproxy '*' -fsS --max-time 3 http://127.0.0.1:8080/health
+echo

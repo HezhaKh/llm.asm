@@ -3,10 +3,15 @@ default rel
 %include "engine_abi.inc"
 
 %define CLIENTS 48
+%ifdef X570E_LINUX_Q8
+%define BODY_MAX X570E_BODY
+%define MAX_GEN 8192
+%else
 %define BODY_MAX 65536
+%define MAX_GEN 2048
+%endif
 %define HEADER_MAX 8192
 %define INPUT_MAX (BODY_MAX+2*HEADER_MAX+4) ; room for terminal chunk/trailers
-%define MAX_GEN 2048
 %define EPOLLIN 1
 %define EPOLLOUT 4
 %define EPOLLERR 8

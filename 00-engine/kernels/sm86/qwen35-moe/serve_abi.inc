@@ -19,6 +19,9 @@ abi_prev_tok:       resd 1
 abi_active:         resd 1
 abi_need_step:      resd 1
 abi_use_sample:     resd 1
+%ifdef X570E_LINUX_Q8
+abi_encoding_failed: resb 1
+%endif
 
 section .text
 serve_abi_loop:
@@ -107,7 +110,14 @@ serve_abi_loop:
     sub     rdx, 8
     test    rdx, rdx
     jz      .send_err
+%ifdef X570E_LINUX_Q8
+    mov     byte [abi_encoding_failed], 0
+%endif
     call    encode_raw
+%ifdef X570E_LINUX_Q8
+    cmp     byte [abi_encoding_failed], 0
+    jne     .send_err
+%endif
     sub     rdi, text_ids
     shr     rdi, 2
     mov     [rel abi_prompt_toks], rdi

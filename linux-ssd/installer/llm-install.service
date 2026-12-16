@@ -1,0 +1,16 @@
+[Unit]
+Description=Install Ubuntu and Qwen from the read-only USB
+ConditionKernelCommandLine=boot=llmssd
+After=basic.target systemd-udev-trigger.service
+Conflicts=getty@tty1.service serial-getty@ttyS0.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -B -u /usr/local/lib/llm-installer/install.py
+Environment=TERM=linux
+StandardInput=tty-force
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/console
+TTYReset=yes
+LimitCORE=0

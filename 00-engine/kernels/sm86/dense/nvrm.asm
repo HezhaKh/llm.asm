@@ -1210,6 +1210,12 @@ gpu_init:
     jmp     .select_card
 
 .found_card:
+%ifdef X570E_LINUX_Q8
+    ; Recheck nv_ioctl_card_info_t.pci_info before opening the card.
+    ; PCI ranking can change if the driver resets after the launcher probe.
+    cmp     dword [rsi + 12], 0x2bb310de  ; vendor_id, device_id (u16 each)
+    jne     .err7
+%endif
     mov     eax, [rsi + CARDINFO_GPU_ID]
     mov     [rbx + GPU_ID], eax
     mov     eax, [rsi + CARDINFO_MINOR]

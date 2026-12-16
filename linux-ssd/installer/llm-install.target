@@ -1,0 +1,7 @@
+[Unit]
+Description=llm.asm offline SSD installation
+Requires=basic.target llm-install.service
+After=basic.target
+Conflicts=shutdown.target
+Before=shutdown.target
+AllowIsolate=yes

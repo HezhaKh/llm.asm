@@ -1,7 +1,11 @@
 %include "constants.inc"
 extern tok_encode_bpe
 global g_ctx
+%ifdef X570E_LINUX_Q8
+%define TEXT_CAP X570E_PROMPT
+%else
 %define TEXT_CAP 262144
+%endif
 section .rodata
 token_types_key: db 'tokenizer.ggml.token_type',0
 tokens_key: db 'tokenizer.ggml.tokens',0
@@ -430,6 +434,17 @@ encode_text:
     mov rdx,[out_end]
     mov rcx,rsi
     call tok_encode_bpe
+%ifdef X570E_LINUX_Q8
+    ; A single unbroken piece can exceed the shared BPE workspace. Never
+    ; add TOK_TOO_LONG (-1) to the destination or lose the server session.
+    test rax,rax
+    jns .encoded
+    cmp byte [serve_abi_mode],0
+    je bad_vocab
+    mov byte [abi_encoding_failed],1
+    xor eax,eax
+.encoded:
+%endif
     shl rax,2
     add [out_end],rax
     mov r12,r13
