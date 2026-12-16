@@ -13,6 +13,9 @@
 %define DHCP_STATE_DISCOVER 1
 %define DHCP_STATE_REQUEST  2
 %define DHCP_STATE_BOUND    3
+%ifdef X570E_DIRECT
+%define DHCP_STATE_NAK      4
+%endif
 
 ; Fallback static config (network byte order as LE dwords):
 %define NET_STATIC_IP       0xFA01A8C0  ; 192.168.1.250
@@ -131,6 +134,11 @@ net_dhcp_send_msg:
     mov byte [rbx+3],0                  ; hops = 0
     mov eax,[dhcp_xid]
     mov [rbx+4],eax                     ; xid
+%ifdef X570E_DIRECT
+    ; The selecting REQUEST and its retries repeat the DISCOVER's secs.
+    mov ax,[dhcp_secs_be]
+    mov [rbx+8],ax
+%endif
     xor eax,eax
     cmp byte [dhcp_bcast],0
     je .fl_ok
@@ -210,6 +218,19 @@ net_dhcp_send_msg:
     mov r8d,300
     lea r9,[k_eth_bcast]
     call net_udp_send
+%ifdef X570E_DIRECT
+    cmp r12d,1
+    jne .request
+    inc dword [dhcp_discover_count]
+    jmp .sent
+.request:
+    inc dword [dhcp_request_count]
+.sent:
+    test eax,eax
+    jnz .done
+    inc dword [dhcp_tx_failed]
+.done:
+%endif
 
     pop r12
     pop rbx
@@ -217,13 +238,19 @@ net_dhcp_send_msg:
 
 ; ----------------------------------------------------------------------------
 ; net_dhcp_rx(edi=src_ip_nbo, rsi=pkt, edx=len)
-; Parses OFFER (type 2) and ACK (type 5) with strict TLV bounds checks.
+; Parses OFFER and ACK. The direct desktop also handles a selected
+; server's NAK while waiting for the ACK.
 ; ----------------------------------------------------------------------------
 net_dhcp_rx:
     cmp byte [dhcp_state],DHCP_STATE_IDLE
     je .ret
     cmp byte [dhcp_state],DHCP_STATE_BOUND
+%ifdef X570E_DIRECT
+    jae .ret                            ; also ignore replies after a NAK
+    inc dword [dhcp_reply_count]         ; UDP 67 -> 68, before matching xid
+%else
     je .ret
+%endif
     cmp edx,240
     jb .ret
     cmp byte [rsi+0],2                  ; op == BOOTREPLY?
@@ -252,7 +279,11 @@ net_dhcp_rx:
 
     xor ebx,ebx                         ; msg_type = 0
     mov r8d,NET_STATIC_MASK             ; default subnet mask 255.255.255.0
+%ifdef X570E_DIRECT
+    xor r9d,r9d                         ; siaddr names the next boot server
+%else
     mov r9d,[r13+20]                    ; siaddr fallback
+%endif
     mov r10d,0                          ; router gw = 0
 %ifdef X570E_DIRECT
     ; An ACK may omit options from the OFFER. A preset /24 here used to
@@ -346,6 +377,30 @@ net_dhcp_rx:
     jmp .opt_lp
 
 .opt_done:
+%ifdef X570E_DIRECT
+    cmp byte [dhcp_state],DHCP_STATE_REQUEST
+    jne .server
+    ; A DHCPNAK has zero yiaddr. Only an explicit matching option 54
+    ; may reject this offer. Restart outside the receive callback.
+    cmp ebx,6
+    jne .check_ack
+    test r9d,r9d
+    jz .done
+    cmp r9d,[dhcp_server_ip]
+    jne .done
+    inc dword [dhcp_nak_count]
+    mov byte [dhcp_state],DHCP_STATE_NAK
+    jmp .done
+.check_ack:
+    mov eax,[r13+16]
+    cmp eax,[dhcp_offered_ip]
+    jne .done
+    test r9d,r9d
+    jz .server
+    cmp r9d,[dhcp_server_ip]
+    jne .done
+.server:
+%endif
     test r9d,r9d
     jnz .srv_ok
     mov r9d,r12d                        ; fallback server_id = IPv4 src_ip
@@ -364,6 +419,7 @@ net_dhcp_rx:
     mov [dhcp_offered_mask],r8d
     mov [dhcp_offered_gw],r10d
 %ifdef X570E_DIRECT
+    inc dword [dhcp_offer_count]
     mov rax,[dns_option]
     mov [dns_offer],rax
 %endif
@@ -389,6 +445,7 @@ net_dhcp_rx:
 .gw_ok:
     mov [net_gw],r10d
 %ifdef X570E_DIRECT
+    inc dword [dhcp_ack_count]
     mov rax,[dns_option]
     test rax,rax
     cmovz rax,[dns_offer]
@@ -415,11 +472,26 @@ net_dhcp_acquire:
     push r12
     push r13
 
+%ifdef X570E_DIRECT
+    mov dword [dhcp_discover_count],0
+    mov dword [dhcp_request_count],0
+    mov dword [dhcp_offer_count],0
+    mov dword [dhcp_nak_count],0
+    mov dword [dhcp_ack_count],0
+    mov dword [dhcp_tx_failed],0
+    mov dword [dhcp_reply_count],0
+    call net_now_ms
+    mov r12,rax                         ; one deadline across NAK recovery
+%endif
     ; Generate unique transaction ID from MAC + TSC
     rdtsc
     xor eax,[net_mac+2]
     xor eax,0x4c4c4d30                  ; '0MLL'
     mov [dhcp_xid],eax
+%ifdef X570E_DIRECT
+.begin:
+    mov word [dhcp_secs_be],0
+%endif
     mov dword [dhcp_offered_ip],0
     mov dword [dhcp_server_ip],0
     mov dword [dhcp_offered_mask],NET_STATIC_MASK
@@ -431,7 +503,11 @@ net_dhcp_acquire:
     mov byte [dns_waiting],0
 %endif
     mov byte [dhcp_state],DHCP_STATE_DISCOVER
+%ifdef X570E_DIRECT
+    mov byte [dhcp_bcast],1             ; prefer broadcast before assigning IP
+%else
     mov byte [dhcp_bcast],0             ; start with standard unicast (0x0000), toggle on retry
+%endif
     mov byte [net_dhcp_ok],0
     mov dword [net_ip],0
 
@@ -440,19 +516,41 @@ net_dhcp_acquire:
     call net_dhcp_send_msg
 
     call net_now_ms
+%ifndef X570E_DIRECT
     mov r12,rax                         ; t_start
+%endif
     mov r13,rax                         ; t_last_tx
 
 .loop:
+%ifdef X570E_DIRECT
+    mov bl,[dhcp_state]
+%endif
     call net_poll_rx_only
     cmp byte [dhcp_state],DHCP_STATE_BOUND
     je .bound
 
     call net_now_ms
+%ifdef X570E_DIRECT
+    ; A delayed OFFER triggers an immediate REQUEST in net_dhcp_rx.
+    ; Time the next retry from that REQUEST instead of the last DISCOVER.
+    cmp bl,[dhcp_state]
+    cmovne r13,rax
+%endif
     mov rbx,rax
     sub rbx,r12
     cmp rbx,9000                        ; 9.0s total timeout (allows dnsmasq 1-3s ping-check!)
     jae .timeout
+%ifdef X570E_DIRECT
+    cmp byte [dhcp_state],DHCP_STATE_NAK
+    jne .retry
+    cmp dword [dhcp_nak_count],1
+    ja .timeout                         ; never loop on a rejecting server
+    rdtsc
+    or eax,1
+    xor [dhcp_xid],eax                  ; cannot equal previous transaction ID
+    jmp .begin
+.retry:
+%endif
 
     mov rbx,rax
     sub rbx,r13
@@ -461,6 +559,14 @@ net_dhcp_acquire:
     cmp rbx,1800                        ; retry DISCOVER every 1.8s (alternating unicast/bcast)
     jb .spin
     mov r13,rax
+%ifdef X570E_DIRECT
+    sub rax,r12                         ; elapsed ms bounded by nine seconds
+    xor edx,edx
+    mov ecx,1000
+    div ecx
+    rol ax,8
+    mov [dhcp_secs_be],ax
+%endif
     xor byte [dhcp_bcast],1
     mov edi,1
     call net_dhcp_send_msg

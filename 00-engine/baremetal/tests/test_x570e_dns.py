@@ -1,4 +1,4 @@
-"""Host tests for the X570-E outbound DNS client, with no NIC or live DNS."""
+"""Host tests for X570-E DHCP and DNS, with no NIC or live servers."""
 
 import ctypes as c
 from pathlib import Path
@@ -22,6 +22,8 @@ section .text
 %ifdef X570E_DIRECT
 global dns_resolve, dns_server, dns_waiting, dns_answer
 global dns_secondary, dns_manual, dns_detail, attempts, invalidations, fail_first
+global dhcp_discover_count, dhcp_request_count, dhcp_offer_count, dhcp_nak_count
+global dhcp_ack_count, dhcp_tx_failed, dhcp_reply_count, poll_fn, mock_ms
 ; Deterministic transaction ID and port, independent of the host's CPU.
 %macro cpuid 0
     mov ecx,1<<30
@@ -53,10 +55,21 @@ net_arp_update:
 net_tcp_rx:
     ret
 net_now_ms:
-    add qword [clock],500
-    mov rax,[clock]
+    add qword [mock_ms],500
+    mov rax,[mock_ms]
     ret
 net_poll_rx_only:
+%ifdef X570E_DIRECT
+    cmp qword [poll_fn],0
+    je .packet
+    push rbp
+    mov rbp,rsp
+    and rsp,-16
+    call [poll_fn]
+    leave
+    ret
+.packet:
+%endif
     xor ecx,ecx
     xchg ecx,[reply_len]
     test ecx,ecx
@@ -78,7 +91,8 @@ section .bss
 %ifdef X570E_DIRECT
 DNS_BSS
 %endif
-clock: resq 1
+poll_fn: resq 1
+mock_ms: resq 1
 tx_count: resd 1
 attempts: resd 1
 invalidations: resd 1
@@ -136,6 +150,78 @@ def packet(answers=None, *, ident=0x1234, flags=0x8180, questions=1, count=1,
             total = (total >> 16) + (total & 65535)
         segment = segment[:6] + pack("!H", 65535-total or 65535) + segment[8:]
     return segment
+
+
+def test_dhcp():
+    with tempfile.TemporaryDirectory() as folder:
+        lib = build(folder, True)
+
+        def field(key, typ=c.c_uint32):
+            return typ.in_dll(lib, key)
+
+        def counts():
+            return tuple(field(key).value for key in (
+                "dhcp_discover_count", "dhcp_offer_count", "dhcp_request_count",
+                "dhcp_ack_count", "dhcp_nak_count", "dhcp_tx_failed", "dhcp_reply_count"))
+
+        def exchange(schedule, *, fail=0):
+            # Each poll sees the most recent transmitted UDP packet. The
+            # server echoes xid and chaddr. A NAK has zero yiaddr.
+            history = []
+
+            @c.CFUNCTYPE(None)
+            def poll():
+                msg = field("net_udp_tx_buf", c.c_char * 308).raw[8:]
+                event = schedule.get(len(history))
+                history.append((field("tx_count").value, msg[242], msg[4:8],
+                                *unpack("!HH", msg[8:12])))
+                if event is None:
+                    return
+                kind, server = event
+                body = bytearray(msg[:240])
+                body[0] = 2
+                if kind != 6:
+                    body[16:20] = CLIENT
+                body += bytes([53, 1, kind])
+                if server:
+                    body += bytes([54, 4]) + server
+                body += b"\xff"
+                udp = pack("!4H", 67, 68, 8 + len(body), 0) + body
+                lib.net_udp_rx(nbo(DNS), 0xffffffff, udp, len(udp))
+
+            field("tx_count").value = 0
+            field("fail_first").value = fail
+            field("mock_ms", c.c_uint64).value = 0
+            field("poll_fn", c.c_void_p).value = c.cast(poll, c.c_void_p).value
+            try:
+                result = lib.net_dhcp_acquire()
+            finally:
+                field("poll_fn", c.c_void_p).value = None
+            assert field("mock_ms", c.c_uint64).value <= 9500
+            return result, history
+
+        offer, nak, ack = (2, DNS), (6, DNS), (5, DNS)
+        # The first send fails. The OFFER comes one second after the
+        # retransmit. No duplicate REQUEST is due on that same tick.
+        ok, hist = exchange({6: offer, 7: nak, 8: offer, 9: ack}, fail=1)
+        assert ok and counts() == (3, 2, 2, 1, 1, 1, 4), (hist, counts())
+        xid = hist[0][2]
+        assert hist[0] == (1, 1, xid, 0, 0x8000)
+        assert hist[4] == (2, 1, xid, 2, 0)
+        assert hist[7] == (3, 3, xid, 2, 0)
+        assert hist[8][2] != xid and hist[8][2] == hist[9][2]
+        assert hist[8][3:] == hist[9][3:] == (0, 0x8000)
+        assert field("net_ip").value == nbo(CLIENT)
+
+        # Reject an unselected server's NAK/ACK and an unidentified NAK.
+        ok, _ = exchange({0: offer, 1: (6, IP), 2: (6, None), 3: (5, IP), 4: ack})
+        assert ok and counts()[3:] == (1, 0, 0, 5)
+        ok, _ = exchange({0: offer, 1: nak, 2: offer, 3: nak})
+        assert not ok and counts() == (2, 2, 2, 0, 2, 0, 4)
+        assert not field("net_ip").value and not field("net_dhcp_ok", c.c_uint8).value
+        # Late NAK must not reset the overall deadline.
+        ok, _ = exchange({10: offer, 11: nak})
+        assert not ok and counts()[3:] == (0, 1, 0, 2)
 
 
 def test_dns():
@@ -249,5 +335,6 @@ def test_dns():
 
 
 if __name__ == "__main__":
+    test_dhcp()
     test_dns()
-    print("PASS X570-E DHCP, outbound DNS, name compression and response bounds")
+    print("PASS X570-E DHCP retries, NAK recovery, outbound DNS, name compression and response bounds")

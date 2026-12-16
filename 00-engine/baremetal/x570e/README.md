@@ -8,18 +8,21 @@ This UEFI build connects the [upstream desktop at db1c051](https://github.com/al
 
 ## First boot
 
-1. Connect the display to the RTX 3080. Check that firmware setup appears there. Connect the router to the [Intel I211-AT 1 Gb port](https://rog.asus.com/motherboards/rog-strix/rog-strix-x570-e-gaming-model/spec/). The Realtek RTL8125 2.5 Gb port requires a firmware Simple Network Protocol (SNP) driver.
+1. Connect the display to the RTX 3080. Check that firmware setup appears there. For the first network test, connect a LAN port on the router to the [Intel I211-AT 1 Gb port](https://rog.asus.com/motherboards/rog-strix/rog-strix-x570-e-gaming-model/spec/). The [ASUS rear panel diagram on page 2-14](https://dlcdnets.asus.com/pub/ASUS/mb/SocketAM4/ROG_STRIX_X570-E_GAMING/E15826_ROG_STRIX_X570-E_GAMING_UM_v2_WEB.pdf#page=50) marks it as **4**. Port **3** is the Realtek RTL8125 2.5 Gb port, which requires a firmware Simple Network Protocol (SNP) driver.
 2. Start the USB's UEFI entry. The firmware must permit these unsigned EFI programs. The launcher enters `PRO5000.EFI` directly with no menu or automatic fallback. The 3080 payload remains separate. Chat works with the cable unplugged.
 3. Allow several minutes for 69 model parts, GPU initialization and the model self-test. Leave the USB connected. After the first part passes verification, the PRO initializes and the loader transfers the remaining parts. The desktop starts only after the full checksum matches.
 4. Use **F1** for the HUD, **F2** for apps, **F3** for the running app, **Tab** to switch focus, **Esc** to return to chat. Try `/stats` and `/help`. Use `/shutdown` for an orderly shutdown before removing the USB.
 
-The physical X570-E boot of `4fb0102` verified all 69 Q8 parts, Blackwell inference, the RTX 3080 display, the desktop and an Intel DHCP lease. Two DNS lookups failed on that build. The networking changes below still need a retest on the board. This is experimental firmware. Use a dedicated drive.
+Two physical X570-E boots verified all 69 Q8 parts, Blackwell inference, the RTX 3080 display and the desktop. On `4fb0102` the Intel network obtained a lease but DNS failed. On `87709f7` four attempts alternated between reported link loss and no DHCP lease, so DNS was never reached. The adapter recovery changes below still need a retest on the board. This is experimental firmware. Use a dedicated drive.
 
 ## What to test
 
 | Action | Evidence to look for |
 | --- | --- |
 | Type `/net` | A live adapter, DHCP address, gateway and up to two DNS servers. A lease alone does not establish Internet access. |
+| Type `/net intel` | Select the Intel I211 and request a fresh lease. If already selected, it stays open during the retry. |
+| Type `/net realtek` | Select the RTL8125 if firmware supplies an SNP handle. If unavailable, return to `/net intel`. |
+| Type `/net auto` | Reinitialize and select an available adapter automatically. This is the default at every boot. |
 | Type `/net test` and approve with **Y** | A DNS lookup and plain HTTP GET to `http://example.com/`. A valid text reply produces `Public HTTP: 200 text response.` No public probe runs automatically. |
 | Ask “Use devices to show the PCI GPUs and the connected USB interfaces.” | A local `devices` result from the firmware. Check for both GPUs and actual USB IDs. |
 | Ask “Use usb_list to list the boot USB root.” | A real directory listing that includes `EFI`, `BMB` and the log. |
@@ -33,7 +36,9 @@ These tools do not provide raw disk writes, arbitrary firmware control, TLS, a g
 
 ### LAN sharing
 
-Wired networking starts automatically. If firmware does not expose a suitable adapter, the image can bind its embedded [iPXE Intel EFI driver](build_intel.sh) to the Intel controller. It keeps firmware Boot Services active. `/net` retries after a link or DHCP failure. Check the Intel LAN controller is enabled in UEFI if the PCI scan cannot find it.
+Wired networking starts automatically. If firmware does not expose a suitable adapter, the image can bind its embedded [iPXE Intel EFI driver](build_intel.sh) to the Intel controller. It keeps firmware Boot Services active. The client uses one port at a time. Use `/lan off` before changing ports if the LAN server is running. The embedded Intel driver cannot run the Realtek NIC.
+
+If Ethernet fails, leave the cable connected and try `/net intel` and then `/net test`. An ordinary `/net` or `/net test` retries DHCP on an unconfigured adapter without stopping it. This lets link negotiation finish. DHCP uses a nine-second budget per acquisition, starts by requesting broadcast replies, retries unicast, and can restart once after a rejection from the selected server. A valid DHCP exchange is accepted even if the driver reports a stale link flag. Port changes and fresh leases clear any manual DNS choice.
 
 The client waits for a stable link, preserves an offered subnet mask if the DHCP acknowledgment omits it, and ignores unrelated broadcasts when learning the gateway MAC. It tries a second DHCP resolver after a timeout, send failure or server error. A negative answer such as NXDOMAIN is terminal. DNS supports IPv4 A queries over UDP with responses up to 512 bytes.
 
@@ -55,7 +60,8 @@ Start at the last `[2] Starting PRO5000.EFI` in `/PRO5000.LOG`. This historical 
 
 - Expect GPU ID `10de:2bb3`, subsystem device `204d`, memory decoding enabled and bus mastering off on entry. Check the 3080 PCI ID and `matched display 1`. The selected GOP range must be distinct from the PRO aperture.
 - Look for `M2 PASS`, `Streamed model SHA-256 MATCH`, actual context, KV, weights, pool and allocated VRAM, and `WM ready after startup turn`. An M5 error or missing milestone identifies where startup stopped.
-- Ethernet diagnostics distinguish link, DHCP and gateway configuration. Each DNS attempt records the selected resolver slot, whether it used the gateway, and a fixed outcome. Look for `IPv4 answer received.` and then `Public HTTP: 200 text response.` to confirm both steps of the public test.
+- The Ethernet log identifies the selected adapter, the Intel and Realtek SNP handles seen by the firmware, and the carrier flag before and after each DHCP attempt. TX and RX count all frames during the attempt. The DHCP line counts discoveries, matching offers, requests, acknowledgments, rejections, received replies before transaction matching, and failed transmissions. No matching offer means the client cannot yet test DNS. An offer without an acknowledgment points to a later stage of DHCP.
+- Each DNS attempt records the selected resolver slot, whether it used the gateway, and a fixed outcome. Look for `IPv4 answer received.` and then `Public HTTP: 200 text response.` to confirm both steps of the public test.
 - Tool entries record elapsed milliseconds, local or HTTP origin, the tool name and result. The inventory line counts usable PCI rows, USB interfaces and firmware filesystem handles. A single device can have several interfaces. A partial scan means some handles were unavailable or omitted. Successful USB tools log listing length, bytes read or bytes written. Check the file or the answer separately.
 - The logger appends to an existing file, flushes complete lines and stops at 64 MiB or on I/O error. Hardware IDs and firmware addresses can appear. Tool arguments, prompts, replies, file contents, URLs and remote access tokens are excluded from the tool trace. A missing log disables recording. A hard reset can lose the final messages.
 

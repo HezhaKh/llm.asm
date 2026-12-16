@@ -805,13 +805,13 @@ net_print_status:
 
 %ifdef X570E_DIRECT
 ; After the SNP driver's initial port selection, allow the negotiated link
-; to settle for 250 ms before DHCP. Poll every 50 ms for at most 5 s.
+; to settle for 250 ms. DHCP can still succeed while SNP reports no carrier.
 ; No new firmware calls are needed beyond the driver's normal GetStatus.
 net_wait_link_ready:
     push rbx
     push r12
     push r13
-    mov ebx,100
+    mov ebx,21                          ; bounded to 1 s, then try DHCP
     xor r12d,r12d
 .poll:
     call net_link_status
@@ -904,15 +904,9 @@ net_stack_init:
 
     mov byte [net_up],1
 
-%ifdef X570E_DIRECT
-    ; Return SNP ownership to ethernet_status even if there is no link or
-    ; no DHCP lease. It reports the reason and shuts down for a clean retry.
-    call net_wait_link_ready
-    test eax,eax
-    jz .ready
-    call net_dhcp_acquire
-.ready:
-%else
+    ; ethernet_status owns DHCP and retries on the same initialized SNP.
+    ; Taking the Intel adapter down here restarts PHY negotiation.
+%ifndef X570E_DIRECT
     ; Acquire IP via real DHCPv4 (or fall back cleanly to 192.168.1.250/24)
     say k_net_dhcp_start
     call net_dhcp_acquire

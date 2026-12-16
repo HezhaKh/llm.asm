@@ -25,3 +25,9 @@ net_snp_busy:   resb 32
 net_snp_hexbuf: resb 16
 net_snp_path:   resb 1024
 net_snp_ready:  resb 1
+%ifdef X570E_DIRECT
+net_snp_preferred: resd 1               ; 0 = auto, otherwise exact onboard PCI ID
+net_snp_ports:     resb 1               ; SNP handles found, Intel bit 0, Realtek bit 1
+net_snp_status_rc: resq 1
+net_snp_filter_rc: resq 1
+%endif

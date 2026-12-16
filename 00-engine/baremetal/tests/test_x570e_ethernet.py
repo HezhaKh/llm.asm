@@ -12,6 +12,7 @@ bits 64
 default rel
 %define X570E 1
 %define X570E_DIRECT 1
+%define X570E_TRACE 1
 %define NET_SNP_DRIVER 1
 %define NET_TCP_CLIENT 1
 %define NET_TSC_STALL 1
@@ -26,6 +27,7 @@ global status, ethernet_stop, deliver, chat_temp, result, starts, stops, leases
 global intel, realtek, intel_link, realtek_link, lease, gw, dns, received, init_fail
 global net_ip, net_gw, net_mask, dns_server, net_up, net_dhcp_ok, tcpc_state
 global m3b_net_up, net_snp_ready, dns_waiting
+global wm_port_command, wm_lan, agent_input_buf, net_snp_preferred, transcript
 section .text
 %include "net/tcp_layout.inc"
 %include "hal/net_ops.inc"
@@ -35,6 +37,24 @@ section .text
 ; HELPERS
 %include "x570e/ethernet.inc"
 
+wm_chat_puts:
+    ret
+trace_puts:
+    mov rsi,rdi
+    lea rdi,[transcript]
+    add rdi,[trace_used]
+.next:
+    lodsb
+    stosb
+    test al,al
+    jz .done
+    inc qword [trace_used]
+    cmp qword [trace_used],8191
+    jb .next
+    ud2
+.done:
+    ret
+wm_net_status:
 status:
     lea rax,[services]
     mov [net_snp_bs],rax
@@ -99,8 +119,11 @@ ok:
     ret
 net_dhcp_acquire:
     inc byte [leases]
+    mov dword [dhcp_discover_count],1
+    mov dword [dhcp_ack_count],0
     cmp byte [lease],0
     je ok
+    inc dword [dhcp_ack_count]
     mov dword [net_ip],0x0f02000a
     mov dword [net_mask],0x00ffffff
     mov eax,[gw]
@@ -132,6 +155,7 @@ net_udp_rx:
 section .data
 %include "drivers/net_snp/snp_data.inc"
 ETHERNET_DATA
+WM_NETWORK_DATA
 k_eth_bcast: times 6 db 0xff
 %macro slot 3
     times %2-($-%1) db 0
@@ -142,6 +166,7 @@ services:
     slot services,NS_BS_HANDLE_PROTOCOL,protocol
     slot services,NS_BS_LOCATE_DEVICE_PATH,locate_path
     slot services,NS_BS_STALL,ok
+    slot services,NS_BS_CONNECT_CONTROLLER,ok
     slot services,NS_BS_LOCATE_HANDLE_BUFFER,locate
 pci: dq 0
     slot pci,NS_PCI_IO_PCI_READ,read_id
@@ -176,6 +201,11 @@ section .bss
 %include "drivers/net_snp/snp_state.inc"
 ETHERNET_BSS
 chat_temp: resb CHAT_TEMP
+chat_decimal: resb 22
+agent_input_buf: resb 128
+wm_lan: resb 1
+transcript: resb 8192
+trace_used: resq 1
 dns_server: resd 1
 dns_secondary: resd 1
 dns_manual: resd 1
@@ -199,6 +229,10 @@ def test_ethernet():
     helpers = [
         source("x570e/tools.inc", r"^%macro chat_add .*?^%endmacro"),
         source("x570e/tools.inc", r"^chat_append:.*?^    ret"),
+        source("x570e/tools.inc", r"^chat_uint:.*?^    jmp chat_append"),
+        source("os/tiny_c.inc", r"^tc_streq:.*?^\.ne:.*?^    ret"),
+        source("x570e/network.inc", r"^wm_port_command:.*?^\.other:.*?^    ret"),
+        source("x570e/network.inc", r"^%macro WM_NETWORK_DATA .*?^%endmacro"),
         source("drivers/nvidia_gb20x/gb20x_m3_bmb.inc", r"^m3b_net_stop:.*?^    ret"),
         source("net/tcp_client.inc", r"^%macro TCPC_HOOK .*?^%endmacro"),
         source("net/tcp.inc", r"^net_tcp_rx:.*?^\.ret:\n    ret"),
@@ -217,11 +251,17 @@ def test_ethernet():
         def word(name):
             return c.c_uint32.in_dll(net, name)
 
-        def report(up):
-            ptr = net.status()
+        def report(up, initialized=True, cmd=None):
+            if cmd:
+                (c.c_char * 128).in_dll(net, "agent_input_buf").value = cmd.encode()
+                assert net.wm_port_command() == 1
+                ptr = c.addressof(byte("chat_temp"))
+            else:
+                ptr = net.status()
             assert ptr == c.addressof(byte("chat_temp")) and word("result").value == up
-            assert all(byte(key).value == up for key in
-                       ("net_up", "net_dhcp_ok", "m3b_net_up", "net_snp_ready"))
+            assert byte("net_dhcp_ok").value == up
+            assert all(byte(key).value == initialized for key in
+                       ("net_up", "m3b_net_up", "net_snp_ready"))
             if not up:
                 assert not any(word(key).value for key in ("net_ip", "net_mask", "net_gw", "dns_server"))
             return " ".join(c.string_at(ptr).decode("ascii").split())
@@ -238,30 +278,52 @@ def test_ethernet():
         assert byte("received").value == 2
         byte("intel_link").value = 0
         byte("dns_waiting").value = 1
+        byte("lease").value = 0
         assert "No Ethernet link" in report(0)
         assert not byte("tcpc_state").value and not byte("dns_waiting").value
-        assert "RTL8125" in report(1)
-        assert byte("starts").value == 3 and byte("stops").value == 2
+        assert byte("starts").value == 1 and byte("stops").value == 0
+        # A fresh valid ACK wins over a stale "down" indication.
+        byte("lease").value = 1
+        assert "despite" in report(1)
+        assert "I211-AT" in report(1) and byte("leases").value == 3
+        assert "RTL8125" in report(1, cmd="/net realtek")
+        assert word("net_snp_preferred").value == 0x812510ec
+        assert byte("starts").value == 2 and byte("stops").value == 1
+        # Auto tries the down preferred I211 once then returns to Realtek.
+        assert "RTL8125" in report(1, cmd="/net auto")
+        assert word("net_snp_preferred").value == 0
+        assert byte("starts").value == 4 and byte("stops").value == 3
         net.ethernet_stop()
         net.ethernet_stop()
-        assert byte("stops").value == 3
+        assert byte("stops").value == 4
         byte("realtek_link").value = 0
-        assert "No Ethernet link" in report(0) and byte("leases").value == 2
-        byte("intel_link").value = 1
         byte("lease").value = 0
-        assert "No IPv4 lease" in report(0)
+        assert "No Ethernet link" in report(0, cmd="/net intel")
+        assert word("net_snp_preferred").value == 0x15398086
+        byte("intel_link").value = 1
+        failure = report(0)
+        assert "No IPv4 lease" in failure and "No matching offer" in failure
+        assert byte("starts").value == 5 and byte("stops").value == 4
         byte("lease").value = 1
         word("gw").value = 0
         assert "No default gateway" in report(0)
         word("gw").value = 0x0202000a
         word("dns").value = 0
         assert "DNS none" in report(1)
+        assert "DNS none" in report(1, cmd="/net intel")
+        assert byte("starts").value == 5 and byte("stops").value == 4
+        log = (c.c_char * 8192).in_dll(net, "transcript").value
+        assert b"Ethernet selected I211-AT (SNP) | SNP I211=1 RTL8125=1" in log
+        assert b"Ethernet selected RTL8125 (SNP)" in log
+        assert b"DHCP carrier=0->0" in log and b" ack=1 " in log and b" ack=0 " in log
+        assert b"10.0.2." not in log
         net.ethernet_stop()
         word("intel").value = word("realtek").value = 0
-        assert "No usable UEFI Ethernet" in report(0)
+        assert "no usable firmware SNP" in report(0, False, "/net realtek")
+        assert "No usable UEFI Ethernet" in report(0, False, "/net auto")
         word("intel").value = 0x100e8086
         byte("init_fail").value = 1
-        assert "No usable UEFI Ethernet" in report(0)
+        assert "No usable UEFI Ethernet" in report(0, False)
         assert byte("starts").value == byte("stops").value
         byte("init_fail").value = 0
         assert "e1000 " in report(1)

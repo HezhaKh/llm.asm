@@ -160,10 +160,59 @@ wm_dns_command:
     mov eax,1
     ret
 .other:
+    jmp wm_port_command
+
+; A local port request changes only the network selection for this boot.
+; Retry DHCP in place on the same adapter. A real port change releases it.
+wm_port_command:
+    lea rdi,[agent_input_buf]
+    lea rsi,[wm_port_intel]
+    call tc_streq
+    test eax,eax
+    mov eax,0x15398086
+    jnz .choose
+    lea rdi,[agent_input_buf]
+    lea rsi,[wm_port_rtl]
+    call tc_streq
+    test eax,eax
+    mov eax,0x812510ec
+    jnz .choose
+    lea rdi,[agent_input_buf]
+    lea rsi,[wm_port_auto]
+    call tc_streq
+    test eax,eax
+    jz .other
+    xor eax,eax
+.choose:
+    cmp byte [wm_lan],0
+    jne .busy
+    mov [net_snp_preferred],eax
+    cmp byte [m3b_net_up],1
+    jne .start
+    cmp eax,[net_pci_id]
+    jne .switch
+    call ethernet_forget_lease
+    jmp .start
+.switch:
+    call ethernet_stop
+.start:
+    call wm_net_status
+    mov eax,1
+    ret
+.busy:
+    lea rdi,[wm_port_busy]
+    call wm_chat_puts
+    mov eax,1
+    ret
+.other:
     xor eax,eax
     ret
 
 %macro WM_NETWORK_DATA 0
+wm_port_intel: db '/net intel',0
+wm_port_rtl: db '/net realtek',0
+wm_port_auto: db '/net auto',0
+wm_port_busy: db 'Use /lan off before switching Ethernet ports.',10,0
 wm_dns_prefix: db '/net dns',0
 wm_dns_help: db 'Use /net dns <IPv4> for this lease or /net dns auto to restore DHCP DNS.',10,0
 wm_test_cmd: db '/net test',0
@@ -171,11 +220,11 @@ wm_test_url: db 'http://example.com/',0
 wm_test_ok: db 'Public HTTP check returned 200 from example.com.',0
 wm_lan_on: db '/lan on',0
 wm_lan_off: db '/lan off',0
-wm_wired: db '/net test checks public HTTP. /net dns <IPv4> or /net dns auto.',10,'LAN server off. /lan on to share on a trusted network.',10,0
+wm_wired: db '/net test checks public HTTP. /net dns <IPv4> or /net dns auto.',10,'Choose /net intel, /net realtek or /net auto.',10,'LAN server off. /lan on to share on a trusted network.',10,0
 wm_server: db 'LAN server on port 8080. /lan off to stop. Token: ',0
 wm_no_token: db 'No secure token. Server remains off.',10,0
 wm_no_snp: db 'Ethernet: no usable UEFI SNP adapter.',10,0
-wm_no_link: db 'Ethernet: cable link down.',10,0
+wm_no_link: db 'Ethernet: adapter reports no link and no DHCP lease.',10,0
 wm_no_dhcp: db 'Ethernet: no DHCP lease.',10,0
 wm_no_gateway: db 'Ethernet: no default gateway.',10,0
 wm_no_dns: db 'Ethernet: DHCP and route, no DNS.',10,0

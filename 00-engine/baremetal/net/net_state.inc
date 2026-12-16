@@ -29,6 +29,18 @@ dhcp_server_ip:     resd 1
 dhcp_offered_mask:  resd 1
 dhcp_offered_gw:    resd 1
 resd 1
+%ifdef X570E_DIRECT
+; Per acquisition, including one bounded restart on DHCPNAK.
+dhcp_discover_count: resd 1
+dhcp_request_count:  resd 1
+dhcp_offer_count:    resd 1
+dhcp_nak_count:      resd 1
+dhcp_ack_count:      resd 1
+dhcp_tx_failed:      resd 1
+dhcp_reply_count:    resd 1
+dhcp_secs_be:        resw 1
+resw 1
+%endif
 net_pm_ticks:       resq 1
 net_tsc_base:       resq 1
 net_tsc_per_ms:     resq 1

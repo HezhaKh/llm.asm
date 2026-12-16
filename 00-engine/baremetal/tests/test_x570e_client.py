@@ -30,6 +30,61 @@ PROBE = """
     mov ebx,eax
     mov rsi,rdi
     call .write
+%ifdef PROBE_RETRY
+    ; The fixture ignored the entire first transaction. A timeout must
+    ; release the lease state without closing or resetting the adapter.
+    test ebx,ebx
+    jnz .retry_error
+    cmp byte [net_dhcp_ok],0
+    jne .retry_error
+    cmp byte [net_up],1
+    jne .retry_error
+    cmp byte [m3b_net_up],1
+    jne .retry_error
+    cmp byte [net_snp_ready],1
+    jne .retry_error
+    mov r12,[net_snp]
+    test r12,r12
+    jz .retry_error
+    mov rax,[net_snp_mode]
+    cmp dword [rax],2                  ; EFI_SIMPLE_NETWORK_MODE.State = Initialized
+    jne .retry_error
+    cmp dword [dhcp_discover_count],2
+    jb .retry_error
+    mov eax,[net_ip]
+    or eax,[net_gw]
+    or eax,[dns_server]
+    or eax,[dhcp_reply_count]
+    or eax,[dhcp_request_count]
+    or eax,[dhcp_tx_failed]
+    jnz .retry_error
+    mov r13,[net_tx_pkts]
+    call wm_ethernet_init
+    mov ebx,eax
+    mov rsi,rdi
+    call .write
+    cmp byte [net_dhcp_ok],1
+    jne .retry_error
+    cmp [net_snp],r12
+    jne .retry_error
+    ; net_init would have reset the TX count. The retry adds DISCOVER,
+    ; REQUEST and the gratuitous ARP to the first transaction's packets.
+    add r13,3
+    cmp [net_tx_pkts],r13
+    jb .retry_error
+    cmp dword [dhcp_offer_count],1
+    jne .retry_error
+    cmp dword [dhcp_ack_count],1
+    jne .retry_error
+    cmp dword [dhcp_tx_failed],0
+    jne .retry_error
+    jmp .retry_ok
+.retry_error:
+    mov eax,21
+    out 0xf4,eax
+    jmp $
+.retry_ok:
+%endif
 %ifdef X570E_INTEL
     cmp byte [eth_intel_started],1
     jne .driver_error
@@ -200,7 +255,7 @@ PROBE = """
 """
 
 
-def build(tmp, intel=False, probe_key=None, manual=False):
+def build(tmp, intel=False, probe_key=None, manual=False, retry=False):
     boot = tmp / "esp/EFI/BOOT"
     boot.mkdir(parents=True)
     src = (ROOT / "drivers/nvidia_gb20x/bmb.asm").read_text()
@@ -213,6 +268,8 @@ def build(tmp, intel=False, probe_key=None, manual=False):
         flags.append(f"-DPROBE_KEY={ord(probe_key)}")
     if manual:
         flags.append("-DPROBE_MANUAL")
+    if retry:
+        flags.append("-DPROBE_RETRY")
     subprocess.run(["nasm", "-Werror", "-f", "bin", "-Ibuild/bmb-fw-610/", "-Ibuild/x570e/",
                     "-I../kernels/sm86/dense/", "-DBMB_STEP=9", "-DBMB_FW=610", "-DBMB_ENGINE",
                     "-DBM_M5", "-DX570E", "-DX570E_DIRECT", "-DX570E_OS", *flags,
@@ -272,7 +329,7 @@ def unrelated_discover():
     return ipv4_frame(b"\xff" * 6, mac, bytes(4), 17, segment, b"\xff" * 4)
 
 
-def reply(frame, seen, primary_failure=None):
+def reply(frame, seen, primary_failure=None, retry_ids=None):
     guest = frame[6:12]
     if frame[12:14] == b"\x08\x06":  # ARP
         if frame[20:22] == b"\0\1" and frame[38:42] == ROUTER:
@@ -301,6 +358,20 @@ def reply(frame, seen, primary_failure=None):
             source_mac = DHCP_MAC
             kind = body[242]
             assert kind in (1, 3)
+            if retry_ids is not None:
+                # Use the XID rather than host wall time to distinguish a
+                # nine-second guest timeout from a DISCOVER retransmission.
+                xid = body[4:8]
+                if not retry_ids or xid != retry_ids[-1]:
+                    assert kind == 1 and len(retry_ids) < 2
+                    assert body[8:12] == b"\0\0\x80\0", "expected initial broadcast, secs=0"
+                    retry_ids.append(xid)
+                if len(retry_ids) == 1:
+                    assert kind == 1
+                    if body[8:10] != b"\0\0":
+                        seen.add("unanswered retry")
+                    return
+                seen.add("fresh lease")
             seen.add("discover" if kind == 1 else "request")
             mask = b"\x01\x04\xff\xff\xff\0"
             servers = ROUTER
@@ -340,6 +411,8 @@ def reply(frame, seen, primary_failure=None):
         else:
             return
         segment = struct.pack("!HHHH", dst, src, 8 + len(answer), 0) + answer
+        if retry_ids is not None and dst == 67 and body[10] & 0x80:
+            return ipv4_frame(b"\xff" * 6, source_mac, sender, proto, segment, b"\xff" * 4)
     elif proto == 6 and dst == 80:
         assert frame[30:34] == ANSWER and frame[:6] == MAC
         sender = ANSWER
@@ -363,8 +436,9 @@ def reply(frame, seen, primary_failure=None):
     return ipv4_frame(guest, source_mac, sender, proto, segment)
 
 
-def serve(host, primary_failure=None):
+def serve(host, primary_failure=None, retry=False):
     seen = set()
+    retry_ids = [] if retry else None
     deadline = monotonic() + 40
     with host.makefile("rb") as stream:
         while True:
@@ -374,12 +448,12 @@ def serve(host, primary_failure=None):
                 return seen
             size, = struct.unpack("!I", header)
             assert 14 <= size <= 2048
-            answer = reply(stream.read(size), seen, primary_failure)
+            answer = reply(stream.read(size), seen, primary_failure, retry_ids)
             if answer:
                 host.sendall(struct.pack("!I", len(answer)) + answer)
 
 
-def boot(tmp, net, pair=None, decline=False, primary_failure=None):
+def boot(tmp, net, pair=None, decline=False, primary_failure=None, retry=False):
     suffix = "_4M.fd" if Path("/usr/share/OVMF/OVMF_CODE_4M.fd").exists() else ".fd"
     code = os.getenv("OVMF_CODE", "/usr/share/OVMF/OVMF_CODE" + suffix)
     variables = os.getenv("OVMF_VARS", "/usr/share/OVMF/OVMF_VARS" + suffix)
@@ -396,7 +470,7 @@ def boot(tmp, net, pair=None, decline=False, primary_failure=None):
         try:
             if pair:
                 pair[1].close()
-                seen = serve(pair[0], primary_failure)
+                seen = serve(pair[0], primary_failure, retry)
             output, errors = proc.communicate(timeout=40)
         finally:
             if proc.poll() is None:
@@ -406,6 +480,8 @@ def boot(tmp, net, pair=None, decline=False, primary_failure=None):
     assert proc.returncode == (35 if pair else 33), (proc.returncode, output, errors)
     if pair:
         expected = {"discover", "request"}
+        if retry:
+            expected.update(("unanswered retry", "fresh lease"))
         if not decline:
             expected.update(("arp", "dns", "syn", "get"))
         if primary_failure and primary_failure != "manual":
@@ -416,14 +492,16 @@ def boot(tmp, net, pair=None, decline=False, primary_failure=None):
     return output
 
 
-def fetch_page(tmp, intel=False, probe_key=None, primary_failure=None):
+def fetch_page(tmp, intel=False, probe_key=None, primary_failure=None, retry=False):
     nic = "e1000,netdev=n" + (",romfile=" if intel else "")
     host, guest = socket.socketpair()
     with host, guest:
         page = boot(tmp, ["-netdev", f"socket,id=n,fd={guest.fileno()}",
                           "-device", nic], (host, guest), decline=probe_key == "n",
-                    primary_failure=primary_failure)
+                    primary_failure=primary_failure, retry=retry)
     assert "DHCP on e1000 (SNP)" in page and "IPv4     10.7.0.12" in page
+    if retry:
+        assert 0 <= page.find("No IPv4 lease") < page.index("DHCP on e1000 (SNP)"), page
     dns = "10.7.1.53" if primary_failure else "10.7.0.1"
     assert "Gateway  10.7.0.1" in page and f"DNS      {dns}" in page
     if probe_key:
@@ -463,6 +541,8 @@ def test_client(intel=False):
             fetch_page(tmp / "probe-Y", intel=intel, probe_key="Y", primary_failure=failure)
         build(tmp / "manual", intel=intel, probe_key="Y", manual=True)
         fetch_page(tmp / "manual", intel=intel, probe_key="Y", primary_failure="manual")
+        build(tmp / "retry", intel=intel, probe_key="Y", retry=True)
+        fetch_page(tmp / "retry", intel=intel, probe_key="Y", retry=True)
 
 
 if __name__ == "__main__":

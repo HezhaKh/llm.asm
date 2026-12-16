@@ -129,7 +129,9 @@ net_init:
     mov qword [net_tx_pkts],0
 
 %ifdef X570E_DIRECT
-    xor r13d,r13d                       ; normal PCI preference on first pick
+    mov r13d,[net_snp_preferred]        ; default 0, explicit port on local request
+    mov byte [net_snp_ports],0
+    mov qword [net_snp_status_rc],0
 %endif
 %ifdef X570E_INTEL
     mov byte [eth_intel_stage],0
@@ -143,6 +145,8 @@ net_init:
     test rax,rax
 %ifdef X570E_INTEL
     jnz .have_snp
+    cmp r13d,0x812510ec                 ; the embedded driver is Intel-only
+    je .fail
     call net_snp_load_intel
     call net_snp_pick
     test rax,rax
@@ -201,6 +205,9 @@ net_init:
     xor r8d,r8d
     xor r9d,r9d
     ns_snp NS_SNP_RECEIVE_FILTERS
+%ifdef X570E_DIRECT
+    mov [net_snp_filter_rc],rax
+%endif
     mov eax,[r12+NS_MODE_CURRENT_ADDRESS]
     mov [net_mac],eax
     mov ax,[r12+NS_MODE_CURRENT_ADDRESS+4]
@@ -229,6 +236,12 @@ net_init:
 .alternate:
     call net_snp_pick
     test rax,rax
+    jnz .found_alternate
+    ; Firmware may have connected just one port before the first pick.
+    call net_snp_connect_fw
+    call net_snp_pick
+    test rax,rax
+.found_alternate:
 %ifdef X570E_INTEL
     jnz .switch
     cmp r13d,0x15398086                 ; firmware only exposed the RTL8125
@@ -456,6 +469,9 @@ net_link_status:
     lea rsi,[net_snp_irq]
     xor edx,edx
     ns_snp NS_SNP_GET_STATUS
+%ifdef X570E_DIRECT
+    mov [net_snp_status_rc],rax
+%endif
     mov rcx,[net_snp_mode]
     mov eax,1
     cmp byte [rcx+NS_MODE_MEDIA_PRESENT_SUPPORTED],0
@@ -503,6 +519,13 @@ net_snp_connect_fw:
     call net_snp_pci_id
     test eax,eax
     jz .next
+%ifdef X570E_DIRECT
+    test r13d,r13d
+    jz .match
+    cmp eax,r13d
+    jne .next
+.match:
+%endif
     call net_match_pci_id
     test rax,rax
     jz .next
@@ -854,6 +877,16 @@ net_snp_pick:
     call net_snp_pci_id
     lea rcx,[net_snp_ids]
     mov [rcx+rbx*4],eax
+%ifdef X570E_DIRECT
+    cmp eax,0x15398086
+    jne .check_rtl
+    or byte [net_snp_ports],1
+.check_rtl:
+    cmp eax,0x812510ec
+    jne .mapped
+    or byte [net_snp_ports],2
+.mapped:
+%endif
     mov eax,[net_snp_bdf]
     lea rcx,[net_snp_bdfs]
     mov [rcx+rbx*4],eax
