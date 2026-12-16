@@ -130,10 +130,9 @@ read_key_dual:
     mov edi,M3_WD_SERVE
     call m3_wd
 .poll:
-    cmp byte [wm_lan],1
-    jne .tick
+    ; Keep the SNP receive ring drained and answer ARP even during a long
+    ; pause in chat. net_poll gates the TCP server and HTTP on wm_lan.
     call net_poll
-.tick:
     call wm_idle_tick
     call try_read_key_dual
     test eax,eax

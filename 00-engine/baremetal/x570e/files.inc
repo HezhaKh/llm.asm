@@ -72,6 +72,10 @@ files_scan:
     push r13
     mov dword [files_nusb],0
     mov dword [files_ndisk],0
+%ifdef X570E_OS
+    mov byte [files_scan_ok],0
+    mov byte [files_boot_seen],0
+%endif
     mov byte [files_scanned],1
     lea rdi,[files_ifaces]
     mov ecx,FILES_EXTRA_MAX
@@ -92,6 +96,9 @@ files_scan:
     mov r13,[files_count]
     cmp r13,128
     ja .free
+%ifdef X570E_OS
+    mov byte [files_scan_ok],1
+%endif
     xor ebx,ebx
 .next:
     cmp rbx,r13
@@ -102,7 +109,17 @@ files_scan:
     test rax,rax
     jz .free
     cmp rdi,[rax+LOADED_IMAGE_DEVICE]
+%ifdef X570E_OS
+    jne .other
+    ; The boot label is always shown. Only count a matching SFS handle
+    ; from this scan, without opening or mounting any additional volume.
+    cmp qword [sfs],0
+    setne byte [files_boot_seen]
+    jmp .next
+.other:
+%else
     je .next
+%endif
     call files_get_usb
     mov rax,[files_sfs]
     test rax,rax
@@ -735,6 +752,10 @@ files_size: resq 1
 files_buf: resb FILES_INFO_CAP
 files_path: resw 257
 files_scanned: resb 1
+%ifdef X570E_OS
+files_scan_ok: resb 1
+files_boot_seen: resb 1
+%endif
 files_usb_node: resb 1
 files_ok: resb 1
 files_text: resb FILES_CAP+1

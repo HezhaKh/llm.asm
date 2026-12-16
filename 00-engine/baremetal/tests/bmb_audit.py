@@ -480,11 +480,20 @@ def audit_chat_actions():
                   and img.startswith(b"/net test\0", addr["wm_test_cmd"] - BASE)
                   and img.startswith(b"http://example.com/\0", addr["wm_test_url"] - BASE)
                   and probe[:15] == ["lea rdi, [agent_input_buf]", "lea rsi, [wm_test_cmd]", "call tc_streq",
-                                     "test eax, eax", "je out", "call wm_ethernet_init", "test eax, eax",
+                                     "test eax, eax", "je wm_dns_command", "call wm_ethernet_init", "test eax, eax",
                                      "je show", "lea rdi, [tool_http_q]", "lea rsi, [wm_test_url]",
                                      "call tool_confirm", "test eax, eax", "je cancel", "lea rdi, [wm_test_url]",
                                      "call web_fetch"],
                   "X570-E OS: public connectivity test requires local command and Y for the fixed URL")
+            dns = function_body("wm_dns_command", symbols)
+            check([(f, op) for f, op, _ in callers("wm_dns_command")] == [("wm_net_probe", "je")]
+                  and img.startswith(b"/net dns\0", addr["wm_dns_prefix"] - BASE)
+                  and dns[:4] == ["lea rdi, [agent_input_buf]", "lea rsi, [wm_dns_prefix]",
+                                  "call web_prefix", "jne other"]
+                  and [op for op in dns if op.startswith("call ")] ==
+                  ["call web_prefix", "call wm_ethernet_init", "call web_parse_ipv4",
+                   "call dns_check_peer", "call wm_net_status", "call wm_chat_puts"],
+                  "X570-E OS: resolver selection is local only and does not trigger a DNS request")
             calls = [x for x in calls if x[0] != "wm_net_probe"]
         ok = len(calls) == 1 and calls[0][:2] == ("x570e_exec_tool", "call")
         if ok:

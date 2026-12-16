@@ -260,11 +260,23 @@ web_url:
     test eax,eax
     jnz .done
     lea rsi,[web_err_dns]
+%ifdef X570E_OS
+    cmp qword [dns_detail],0
+    cmovne rsi,[dns_detail]
+%endif
     jmp web_error
 .numeric:
-    cmp r8d,3
-    jne .bad
+    call web_parse_ipv4
+    test eax,eax
+    jz .bad
+.done:
+    ret
+
+; Strict four-octet IPv4 literal. Shared by URLs and the local DNS command.
+; Input RDI = ASCIIZ. Return wire-order EAX or zero.
+web_parse_ipv4:
     xor eax,eax
+    mov r9d,4
 .octet:
     xor edx,edx
     xor ecx,ecx
@@ -275,6 +287,10 @@ web_url:
     je .pack
     test r8d,r8d
     jz .pack
+    cmp r8d,'0'
+    jb .bad
+    cmp r8d,'9'
+    ja .bad
     test ecx,ecx
     jz .first
     test edx,edx
@@ -287,14 +303,23 @@ web_url:
     ja .bad
     jmp .digit
 .pack:
+    test ecx,ecx
+    jz .bad
     shl eax,8
     or eax,edx
+    dec r9d
     test r8d,r8d
-    jnz .octet
-    bswap eax
-    test eax,eax
+    jz .end
+    test r9d,r9d
     jz .bad
-.done:
+    jmp .octet
+.end:
+    test r9d,r9d
+    jnz .bad
+    bswap eax
+    ret
+.bad:
+    xor eax,eax
     ret
 
 ; EDI = IPv4 in wire order, from either a literal or the DNS A record.

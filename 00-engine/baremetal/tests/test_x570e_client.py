@@ -41,6 +41,49 @@ PROBE = """
     cmp dword [net_gw],0x0100070a    ; only our private socketpair fixture
     jne .stop
 %ifdef PROBE_KEY
+%ifdef PROBE_MANUAL
+    ; A manual DNS address is local to this lease and causes no outbound
+    ; query. Retain the DHCP configuration and reject invalid literals.
+    mov r12,[net_tx_pkts]
+    lea rsi,[.manual]
+    call .configure
+    cmp dword [dns_manual],0x350200c0
+    jne .command_error
+    lea rsi,[.auto]
+    call .configure
+    cmp dword [dns_manual],0
+    jne .command_error
+    lea rsi,[.invalid]
+    call .configure
+    cmp dword [dns_manual],0
+    jne .command_error
+    lea rsi,[.manual]
+    call .configure
+    cmp dword [dns_manual],0x350200c0
+    jne .command_error
+    cmp dword [dns_server],0x3501070a
+    jne .command_error
+    cmp r12,[net_tx_pkts]
+    jne .command_error
+    mov dword [chat_log_head],0
+    mov dword [chat_log_count],0
+    jmp .probe
+.manual: db '/net dns 192.0.2.53',0
+.auto: db '/net dns auto',0
+.invalid: db '/net dns 127.0.0.1',0
+.configure:
+    lea rdi,[agent_input_buf]
+.copy:
+    lodsb
+    stosb
+    test al,al
+    jnz .copy
+    call wm_net_probe
+    test eax,eax
+    jz .command_error
+    ret
+.probe:
+%endif
     ; Use a temporary Simple Text Input table. The command, confirmation
     ; prompt, key drain, network stack and chat log are production code.
     sub rsp,48
@@ -137,6 +180,9 @@ PROBE = """
     or eax,[net_mask]
     or eax,[net_gw]
     or eax,[dns_server]
+    or eax,[dns_secondary]
+    or eax,[dns_manual]
+    or eax,[dns_peer]
     or al,[net_up]
     or al,[net_dhcp_ok]
     or al,[m3b_net_up]
@@ -154,7 +200,7 @@ PROBE = """
 """
 
 
-def build(tmp, intel=False, probe_key=None):
+def build(tmp, intel=False, probe_key=None, manual=False):
     boot = tmp / "esp/EFI/BOOT"
     boot.mkdir(parents=True)
     src = (ROOT / "drivers/nvidia_gb20x/bmb.asm").read_text()
@@ -165,6 +211,8 @@ def build(tmp, intel=False, probe_key=None):
     flags = ["-DX570E_INTEL"] if intel else []
     if probe_key:
         flags.append(f"-DPROBE_KEY={ord(probe_key)}")
+    if manual:
+        flags.append("-DPROBE_MANUAL")
     subprocess.run(["nasm", "-Werror", "-f", "bin", "-Ibuild/bmb-fw-610/", "-Ibuild/x570e/",
                     "-I../kernels/sm86/dense/", "-DBMB_STEP=9", "-DBMB_FW=610", "-DBMB_ENGINE",
                     "-DBM_M5", "-DX570E", "-DX570E_DIRECT", "-DX570E_OS", *flags,
@@ -185,6 +233,11 @@ DHCP_MAC = bytes.fromhex("020000000002")
 DHCP = socket.inet_aton("10.7.0.2")
 CLIENT = socket.inet_aton("10.7.0.12")
 ANSWER = socket.inet_aton("93.184.216.34")
+# A /23 OFFER puts PRIMARY on-link despite its different third octet.
+# BACKUP is reached through the router, still inside the socketpair.
+PRIMARY = socket.inet_aton("10.7.1.53")
+PRIMARY_MAC = bytes.fromhex("020000000053")
+BACKUP = socket.inet_aton("192.0.2.53")
 
 
 def checksum(data):
@@ -195,12 +248,39 @@ def checksum(data):
     return struct.pack("!H", total ^ 0xffff)
 
 
-def reply(frame, seen):
+def ipv4_frame(guest, source_mac, sender, proto, segment, destination=CLIENT):
+    pseudo = sender + destination + struct.pack("!BBH", 0, proto, len(segment))
+    offset = 6 if proto == 17 else 16
+    value = checksum(pseudo + segment)
+    if proto == 17 and value == b"\0\0":
+        value = b"\xff\xff"
+    segment = segment[:offset] + value + segment[offset + 2:]
+    ip = struct.pack("!BBHHHBBH", 0x45, 0, 20 + len(segment), 1, 0, 64, proto, 0) + sender + destination
+    return guest + source_mac + b"\x08\0" + ip[:10] + checksum(ip) + ip[12:] + segment
+
+
+def unrelated_discover():
+    # A different device joins the LAN. Its 0.0.0.0 broadcast must never
+    # teach our guest to send off-subnet traffic to that device's MAC.
+    mac = bytes.fromhex("020000000099")
+    body = bytearray(300)
+    body[:8] = bytes.fromhex("0101060011223344")
+    body[10:12] = b"\x80\0"
+    body[28:34] = mac
+    body[236:244] = bytes.fromhex("63825363350101ff")
+    segment = struct.pack("!HHHH", 68, 67, 8 + len(body), 0) + body
+    return ipv4_frame(b"\xff" * 6, mac, bytes(4), 17, segment, b"\xff" * 4)
+
+
+def reply(frame, seen, primary_failure=None):
     guest = frame[6:12]
     if frame[12:14] == b"\x08\x06":  # ARP
         if frame[20:22] == b"\0\1" and frame[38:42] == ROUTER:
             seen.add("arp")
             return guest + MAC + frame[12:20] + b"\0\2" + MAC + ROUTER + guest + CLIENT
+        if primary_failure and frame[20:22] == b"\0\1" and frame[38:42] == PRIMARY:
+            seen.add("primary arp")
+            return guest + PRIMARY_MAC + frame[12:20] + b"\0\2" + PRIMARY_MAC + PRIMARY + guest + CLIENT
         return
     if frame[12:14] != b"\x08\0":
         return
@@ -212,27 +292,54 @@ def reply(frame, seen):
         pseudo = frame[26:34] + struct.pack("!BBH", 0, proto, len(packet))
         assert checksum(pseudo + packet) == b"\0\0", f"Checksum to port {dst}"
     sender = ROUTER
+    source_mac = MAC
     if proto == 17:
         body = packet[8:]
         if (src, dst) == (68, 67) and b"llm-asm" in body:
             # Echo the transaction ID, hardware address and magic cookie.
             sender = DHCP
+            source_mac = DHCP_MAC
             kind = body[242]
             assert kind in (1, 3)
             seen.add("discover" if kind == 1 else "request")
+            mask = b"\x01\x04\xff\xff\xff\0"
+            servers = ROUTER
+            if primary_failure:
+                # The ACK omits option 1. Retain the OFFER's /23 mask.
+                mask = b"\x01\x04\xff\xff\xfe\0" if kind == 1 else b""
+                servers = PRIMARY if primary_failure == "manual" else PRIMARY + BACKUP
             options = (bytes([53, 1, 2 if kind == 1 else 5, 54, 4]) + DHCP +
-                       b"\x01\x04\xff\xff\xff\0\x03\x04" + ROUTER + b"\x06\x04" + ROUTER +
+                       mask + b"\x03\x04" + ROUTER + bytes([6, len(servers)]) + servers +
                        b"\x33\x04\0\0\x0e\x10\xff")
             answer = (b"\2" + body[1:16] + CLIENT + DHCP + body[24:240] + options).ljust(300, b"\0")
         elif dst == 53:
-            assert frame[30:34] == ROUTER and body[12:] == b"\7example\3com\0\0\1\0\1"
-            seen.add("dns")
-            answer = (body[:2] + bytes.fromhex("81800001000100000000") + body[12:] +
-                      bytes.fromhex("c00c000100010000003c0004") + ANSWER)
+            assert body[12:] == b"\7example\3com\0\0\1\0\1"
+            sender = frame[30:34]
+            if primary_failure and sender == PRIMARY:
+                assert "primary arp" in seen and frame[:6] == PRIMARY_MAC, "lost the OFFER subnet mask"
+                seen.add("primary query")
+                if primary_failure == "silent":
+                    if "broadcast" not in seen:
+                        seen.add("broadcast")
+                        return unrelated_discover()
+                    return
+                assert primary_failure == "servfail"
+                source_mac = PRIMARY_MAC
+                answer = body[:2] + bytes.fromhex("81820001000000000000") + body[12:]
+            else:
+                assert sender == (BACKUP if primary_failure else ROUTER), socket.inet_ntoa(sender)
+                if primary_failure:
+                    if primary_failure == "manual":
+                        assert "primary query" not in seen
+                    else:
+                        assert "primary query" in seen, "skipped the first DHCP resolver"
+                    assert "arp" in seen and frame[:6] == MAC, "incorrect gateway MAC for the second resolver"
+                seen.add("dns")
+                answer = (body[:2] + bytes.fromhex("81800001000100000000") + body[12:] +
+                          bytes.fromhex("c00c000100010000003c0004") + ANSWER)
         else:
             return
         segment = struct.pack("!HHHH", dst, src, 8 + len(answer), 0) + answer
-        offset = 6
     elif proto == 6 and dst == 80:
         assert frame[30:34] == ANSWER and frame[:6] == MAC
         sender = ANSWER
@@ -251,17 +358,12 @@ def reply(frame, seen):
             return
         segment = struct.pack("!HHIIBBHHH", 80, src, server_seq, (seq + advance) & 0xffffffff,
                               0x50, flags, 4096, 0, 0) + body
-        offset = 16
     else:
         return
-    pseudo = sender + CLIENT + struct.pack("!BBH", 0, proto, len(segment))
-    segment = segment[:offset] + checksum(pseudo + segment) + segment[offset + 2:]
-    ip = struct.pack("!BBHHHBBH", 0x45, 0, 20 + len(segment), 1, 0, 64, proto, 0) + sender + CLIENT
-    source_mac = DHCP_MAC if sender == DHCP else MAC
-    return guest + source_mac + b"\x08\0" + ip[:10] + checksum(ip) + ip[12:] + segment
+    return ipv4_frame(guest, source_mac, sender, proto, segment)
 
 
-def serve(host):
+def serve(host, primary_failure=None):
     seen = set()
     deadline = monotonic() + 40
     with host.makefile("rb") as stream:
@@ -272,12 +374,12 @@ def serve(host):
                 return seen
             size, = struct.unpack("!I", header)
             assert 14 <= size <= 2048
-            answer = reply(stream.read(size), seen)
+            answer = reply(stream.read(size), seen, primary_failure)
             if answer:
                 host.sendall(struct.pack("!I", len(answer)) + answer)
 
 
-def boot(tmp, net, pair=None, decline=False):
+def boot(tmp, net, pair=None, decline=False, primary_failure=None):
     suffix = "_4M.fd" if Path("/usr/share/OVMF/OVMF_CODE_4M.fd").exists() else ".fd"
     code = os.getenv("OVMF_CODE", "/usr/share/OVMF/OVMF_CODE" + suffix)
     variables = os.getenv("OVMF_VARS", "/usr/share/OVMF/OVMF_VARS" + suffix)
@@ -294,7 +396,7 @@ def boot(tmp, net, pair=None, decline=False):
         try:
             if pair:
                 pair[1].close()
-                seen = serve(pair[0])
+                seen = serve(pair[0], primary_failure)
             output, errors = proc.communicate(timeout=40)
         finally:
             if proc.poll() is None:
@@ -306,18 +408,24 @@ def boot(tmp, net, pair=None, decline=False):
         expected = {"discover", "request"}
         if not decline:
             expected.update(("arp", "dns", "syn", "get"))
+        if primary_failure and primary_failure != "manual":
+            expected.update(("primary arp", "primary query"))
+            if primary_failure == "silent":
+                expected.add("broadcast")
         assert seen == expected, seen
     return output
 
 
-def fetch_page(tmp, intel=False, probe_key=None):
+def fetch_page(tmp, intel=False, probe_key=None, primary_failure=None):
     nic = "e1000,netdev=n" + (",romfile=" if intel else "")
     host, guest = socket.socketpair()
     with host, guest:
         page = boot(tmp, ["-netdev", f"socket,id=n,fd={guest.fileno()}",
-                          "-device", nic], (host, guest), decline=probe_key == "n")
+                          "-device", nic], (host, guest), decline=probe_key == "n",
+                    primary_failure=primary_failure)
     assert "DHCP on e1000 (SNP)" in page and "IPv4     10.7.0.12" in page
-    assert "Gateway  10.7.0.1" in page and "DNS      10.7.0.1" in page
+    dns = "10.7.1.53" if primary_failure else "10.7.0.1"
+    assert "Gateway  10.7.0.1" in page and f"DNS      {dns}" in page
     if probe_key:
         assert page.count("Send unencrypted HTTP GET to http://example.com/") == 1, page
         assert "Y to allow, any other key to cancel." in page, page
@@ -351,6 +459,10 @@ def test_client(intel=False):
             case = tmp / f"probe-{key}"
             build(case, intel=intel, probe_key=key)
             fetch_page(case, intel=intel, probe_key=key)
+        for failure in ("silent", "servfail"):
+            fetch_page(tmp / "probe-Y", intel=intel, probe_key="Y", primary_failure=failure)
+        build(tmp / "manual", intel=intel, probe_key="Y", manual=True)
+        fetch_page(tmp / "manual", intel=intel, probe_key="Y", primary_failure="manual")
 
 
 if __name__ == "__main__":

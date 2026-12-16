@@ -255,7 +255,13 @@ net_dhcp_rx:
     mov r9d,[r13+20]                    ; siaddr fallback
     mov r10d,0                          ; router gw = 0
 %ifdef X570E_DIRECT
-    mov dword [dns_option],0
+    ; An ACK may omit options from the OFFER. A preset /24 here used to
+    ; override the offered prefix and route a local DNS query off-link.
+    cmp byte [dhcp_state],DHCP_STATE_REQUEST
+    jne .mask_ready
+    xor r8d,r8d
+.mask_ready:
+    mov qword [dns_option],0
 %endif
 
     ; Walk DHCP TLV options starting at offset 240
@@ -298,14 +304,31 @@ net_dhcp_rx:
     jmp .opt_nxt
 .chk_srv:
 %ifdef X570E_DIRECT
-    cmp al,6                            ; IPv4 resolver list, first entry
+    cmp al,6                            ; retain two distinct lease resolvers
     jne .server_id
     cmp r15d,4
     jb .opt_nxt
     test r15d,3
     jnz .opt_nxt
-    mov eax,[r13+rcx+2]
+    lea rdx,[r13+rcx+2]
+.resolver:
+    mov eax,[rdx]
+    test eax,eax
+    jz .advance
+    cmp eax,[dns_option]
+    je .advance
+    cmp dword [dns_option],0
+    jne .secondary
     mov [dns_option],eax
+.advance:
+    add rdx,4
+    sub r15d,4
+    jnz .resolver
+    jmp .opt_nxt
+.secondary:
+    cmp dword [dns_option+4],0
+    jne .opt_nxt
+    mov [dns_option+4],eax
     jmp .opt_nxt
 .server_id:
 %endif
@@ -341,8 +364,8 @@ net_dhcp_rx:
     mov [dhcp_offered_mask],r8d
     mov [dhcp_offered_gw],r10d
 %ifdef X570E_DIRECT
-    mov eax,[dns_option]
-    mov [dns_offer],eax
+    mov rax,[dns_option]
+    mov [dns_offer],rax
 %endif
     mov byte [dhcp_state],DHCP_STATE_REQUEST
     mov edi,3                           ; immediately send DHCPREQUEST!
@@ -366,10 +389,10 @@ net_dhcp_rx:
 .gw_ok:
     mov [net_gw],r10d
 %ifdef X570E_DIRECT
-    mov eax,[dns_option]
-    test eax,eax
-    cmovz eax,[dns_offer]
-    mov [dns_server],eax
+    mov rax,[dns_option]
+    test rax,rax
+    cmovz rax,[dns_offer]
+    mov [dns_server],rax
 %endif
     mov byte [dhcp_state],DHCP_STATE_BOUND
     mov byte [net_dhcp_ok],1
@@ -402,8 +425,9 @@ net_dhcp_acquire:
     mov dword [dhcp_offered_mask],NET_STATIC_MASK
     mov dword [dhcp_offered_gw],0
 %ifdef X570E_DIRECT
-    mov dword [dns_offer],0
-    mov dword [dns_server],0
+    mov qword [dns_offer],0
+    mov qword [dns_server],0
+    mov dword [dns_manual],0
     mov byte [dns_waiting],0
 %endif
     mov byte [dhcp_state],DHCP_STATE_DISCOVER
@@ -474,7 +498,7 @@ net_dhcp_acquire:
     mov dword [net_ip],0
     mov dword [net_mask],0
     mov dword [net_gw],0
-    mov dword [dns_server],0
+    mov qword [dns_server],0
     mov byte [net_dhcp_ok],0
 %else
     ; Clean static fallback: 192.168.1.250/24, gateway 192.168.1.1

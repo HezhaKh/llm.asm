@@ -273,6 +273,13 @@ save_text:
     cmp rbx,rax
     sete al
     movzx eax,al
+%ifdef X570E_OS
+    ; After successful flush and close report the sum of all short writes.
+    test eax,eax
+    jz .done
+    mov [save_bytes],r13
+.done:
+%endif
     pop r15
     pop r14
     pop r13

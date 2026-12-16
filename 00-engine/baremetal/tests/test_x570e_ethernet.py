@@ -177,6 +177,9 @@ section .bss
 ETHERNET_BSS
 chat_temp: resb CHAT_TEMP
 dns_server: resd 1
+dns_secondary: resd 1
+dns_manual: resd 1
+dns_peer: resd 1
 result: resd 1
 m3b_net_up: resb 1
 tcpc_state: resb 1

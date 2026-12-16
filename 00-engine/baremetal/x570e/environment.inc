@@ -82,6 +82,10 @@ env_devices:
     chat_add env_pci_heading
     mov r15,rdi
     xor r12d,r12d
+%ifdef X570E_OS
+    mov dword [env_rows],0
+    mov byte [env_scan_ok],0
+%endif
     mov edi,BY_PROTOCOL
     lea rsi,[pci_io_guid]
     xor edx,edx
@@ -97,6 +101,9 @@ env_devices:
     lea rax,[r13-1]
     cmp rax,4095
     ja .unavailable
+%ifdef X570E_OS
+    mov byte [env_scan_ok],1
+%endif
     xor ebx,ebx
     xor r14d,r14d                       ; count skipped handles
 .handle:
@@ -153,6 +160,9 @@ env_devices:
     add rsi,3
     call chat_append
     chat_add chat_lf
+%ifdef X570E_OS
+    inc dword [env_rows]                ; exclude invalid or unreadable functions
+%endif
     mov r15,rdi
     jmp .next
 .skip:
@@ -370,4 +380,8 @@ env_count:  resq 1
 env_handles: resq 1
 env_pci_io: resq 1
 env_cfg:    resd 3
+%ifdef X570E_OS
+env_rows:    resd 1
+env_scan_ok: resb 1
+%endif
 %endmacro

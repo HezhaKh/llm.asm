@@ -21,6 +21,7 @@ section .text
 %include "net/udp_dhcp.inc"
 %ifdef X570E_DIRECT
 global dns_resolve, dns_server, dns_waiting, dns_answer
+global dns_secondary, dns_manual, dns_detail, attempts, invalidations, fail_first
 ; Deterministic transaction ID and port, independent of the host's CPU.
 %macro cpuid 0
     mov ecx,1<<30
@@ -34,7 +35,17 @@ global dns_resolve, dns_server, dns_waiting, dns_answer
 net_eth_send:
     inc dword [tx_count]
 net_arp_resolve:
+    inc dword [attempts]
+    cmp dword [fail_first],0
+    je .ok
+    dec dword [fail_first]
+    xor eax,eax
+    ret
+.ok:
     mov eax,1
+    ret
+net_arp_invalidate:
+    inc dword [invalidations]
     ret
 net_arp_announce:
     inc dword [announces]
@@ -69,6 +80,9 @@ DNS_BSS
 %endif
 clock: resq 1
 tx_count: resd 1
+attempts: resd 1
+invalidations: resd 1
+fail_first: resd 1
 announces: resd 1
 reply_len: resd 1
 src_ip: resd 1
@@ -155,10 +169,12 @@ def test_dns():
         assert field("dns_server").value == 0
         dhcp(5, b"")
         assert field("dns_server").value == nbo(DNS)
+        assert field("dns_secondary").value == nbo(IP)
         field("dhcp_state", c.c_uint8).value = 1
         dhcp(2, b"\x06\x04" + IP)
         dhcp(5, b"\x06\x04" + DNS)
         assert field("dns_server").value == nbo(DNS)
+        assert field("dns_secondary").value == 0
 
         def resolve(data, host=HOST, sender=DNS, target=CLIENT):
             field("tx_count").value = 0
@@ -182,9 +198,27 @@ def test_dns():
         assert resolve(packet(rr(name(b"wrong.org")))) == (0, 1)
         assert resolve(packet(rr(kind=5, data=OWNER)))[0] == 0
         assert resolve(packet(b"", flags=0x8183, count=0)) == (0, 1)
+        assert b'NXDOMAIN' in field("dns_detail", c.c_char_p).value
+        assert resolve(packet(rr(data=bytes(4)))) == (0, 1)
+        assert b'0.0.0.0' in field("dns_detail", c.c_char_p).value
+        field("fail_first").value = 1
+        before = field("invalidations").value
+        assert resolve(packet(checksum=True)) == (nbo(IP), 1)
+        assert field("invalidations").value == before+1
+        assert b'answer received' in field("dns_detail", c.c_char_p).value
+        field("fail_first").value = 2
+        assert resolve(packet()) == (0, 0)
+        assert b'send failed' in field("dns_detail", c.c_char_p).value
+        assert resolve(packet(b"", flags=0x8182, count=0)) == (0, 2)
         assert resolve(packet(), sender=IP) == (0, 2)
         assert resolve(packet(), target=b"\xff"*4) == (0, 2)
         assert resolve(b"") == (0, 2)
+        assert b'timed out' in field("dns_detail", c.c_char_p).value
+        field("net_gw").value = nbo(DNS)
+        field("dns_manual").value = nbo(IP)
+        assert resolve(packet(), sender=IP) == (nbo(IP), 1)
+        assert resolve(packet(), sender=DNS) == (0, 2)
+        field("dns_manual").value = 0
         for bad in (packet(ident=1), packet(flags=0x8380), packet(flags=0x0100),
                     packet(questions=2), packet(question=name(b"bad.org")+pack("!HH", 1, 1)),
                     packet(src=54), packet(dst=53), packet(rr(b"\xc0\x21")),

@@ -13,13 +13,13 @@ This UEFI build connects the [upstream desktop at db1c051](https://github.com/al
 3. Allow several minutes for 69 model parts, GPU initialization and the model self-test. Leave the USB connected. After the first part passes verification, the PRO initializes and the loader transfers the remaining parts. The desktop starts only after the full checksum matches.
 4. Use **F1** for the HUD, **F2** for apps, **F3** for the running app, **Tab** to switch focus, **Esc** to return to chat. Try `/stats` and `/help`. Use `/shutdown` for an orderly shutdown before removing the USB.
 
-The previous 35B Q4 build ran on the physical target and confirmed the 3080 display. The new Q8 model, larger context, Intel driver and desktop bridge still need verification on that board. This is experimental firmware. Use a dedicated drive.
+The physical X570-E boot of `4fb0102` verified all 69 Q8 parts, Blackwell inference, the RTX 3080 display, the desktop and an Intel DHCP lease. Two DNS lookups failed on that build. The networking changes below still need a retest on the board. This is experimental firmware. Use a dedicated drive.
 
 ## What to test
 
 | Action | Evidence to look for |
 | --- | --- |
-| Type `/net` | A live adapter, DHCP address, gateway and DNS server. A lease alone does not establish Internet access. |
+| Type `/net` | A live adapter, DHCP address, gateway and up to two DNS servers. A lease alone does not establish Internet access. |
 | Type `/net test` and approve with **Y** | A DNS lookup and plain HTTP GET to `http://example.com/`. A valid text reply produces `Public HTTP: 200 text response.` No public probe runs automatically. |
 | Ask “Use devices to show the PCI GPUs and the connected USB interfaces.” | A local `devices` result from the firmware. Check for both GPUs and actual USB IDs. |
 | Ask “Use usb_list to list the boot USB root.” | A real directory listing that includes `EFI`, `BMB` and the log. |
@@ -35,13 +35,17 @@ These tools do not provide raw disk writes, arbitrary firmware control, TLS, a g
 
 Wired networking starts automatically. If firmware does not expose a suitable adapter, the image can bind its embedded [iPXE Intel EFI driver](build_intel.sh) to the Intel controller. It keeps firmware Boot Services active. `/net` retries after a link or DHCP failure. Check the Intel LAN controller is enabled in UEFI if the PCI scan cannot find it.
 
+The client waits for a stable link, preserves an offered subnet mask if the DHCP acknowledgment omits it, and ignores unrelated broadcasts when learning the gateway MAC. It tries a second DHCP resolver after a timeout, send failure or server error. A negative answer such as NXDOMAIN is terminal. DNS supports IPv4 A queries over UDP with responses up to 512 bytes.
+
+If `/net test` reports a DNS failure, use `/net dns <IPv4>` with a trusted DNS server allowed on your network. Run `/net test` again and approve with **Y**. The selected resolver receives the hostnames of subsequent approved web requests. The setting sends no query by itself. Use `/net dns auto` to restore DHCP DNS. A detected disconnect, new lease or reboot clears the selection.
+
 The upstream Web UI and OpenAI-compatible HTTP server are off at boot. On a trusted LAN, `/lan on` enables port 8080 and displays the per-session token. `/lan off` closes it. LAN traffic is unencrypted. A remote request uses the single inference context and resets local chat history. Remote OS tools require separate `/httptools on` opt-in. Physical device, file and web-fetch tools stay local.
 
 ## Model and memory
 
 The pinned [Qwen3.5-35B-A3B Q8_0 GGUF](https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/blob/bc014a17be43adabd7066b7a86075ff935c6a4e2/Qwen3.5-35B-A3B-Q8_0.gguf) is 36,903,139,968 bytes. Its SHA-256 is `3808866c016ab02b4adb26b873f7008a2cdd2c0704a39704050119ab0631db46`. The loader authenticates the first 512 MiB part before parsing, keeps a 16 MiB metadata and tokenizer prefix, and reuses a 512 MiB transfer window. All 69 parts from `BMB/Q00.GGU` to `BMB/Q68.GGU` feed one SHA-256 calculation. A missing part, wrong size, bad digest or failed DMA prevents inference.
 
-The [model configuration](https://huggingface.co/Qwen/Qwen3.5-35B-A3B/blob/main/config.json) supports 262,144 positions. The larger context is gated by the pinned file and validated geometry. The host allocator test requests 44,197,478,400 bytes (41.16 GiB), including a 5 GiB FP16 KV cache. That excludes firmware, page tables and GPU driver reservations. Physical allocation and sustained long-context inference must be measured. Higher precision can lower throughput compared with the optimized Q4 expert kernels.
+The [model configuration](https://huggingface.co/Qwen/Qwen3.5-35B-A3B/blob/main/config.json) supports 262,144 positions. The larger context is gated by the pinned file and validated geometry. On the physical board M5 reported 42,182 MiB allocated from a 48,252 MiB pool, including a 5,120 MiB FP16 KV cache. The 128-token decode benchmark measured 104.40 tokens/s. This short test does not predict sustained long-context performance.
 
 The context covers conversation history, input, tools, reasoning and replies together. The original desktop keeps its input buffer, 16,384-token prompt staging buffer, ten tool steps and 12,288-token local generation budget per step. This Q8 build starts at high effort. Use `/effort off`, `/effort low`, `/effort high` or `/effort xhigh` before the first prompt in a fresh chat. The setting guides the model, with no guarantee of a particular reasoning length.
 
@@ -51,7 +55,8 @@ Start at the last `[2] Starting PRO5000.EFI` in `/PRO5000.LOG`. This historical 
 
 - Expect GPU ID `10de:2bb3`, subsystem device `204d`, memory decoding enabled and bus mastering off on entry. Check the 3080 PCI ID and `matched display 1`. The selected GOP range must be distinct from the PRO aperture.
 - Look for `M2 PASS`, `Streamed model SHA-256 MATCH`, actual context, KV, weights, pool and allocated VRAM, and `WM ready after startup turn`. An M5 error or missing milestone identifies where startup stopped.
-- Ethernet diagnostics separate driver loading, binding, link, DHCP, route and DNS availability. HTTP results are logged separately. Each tool entry gives elapsed milliseconds, the local or HTTP origin, a fixed tool name and its result. An `ok` means the handler succeeded. Check the created file or actual answer separately.
+- Ethernet diagnostics distinguish link, DHCP and gateway configuration. Each DNS attempt records the selected resolver slot, whether it used the gateway, and a fixed outcome. Look for `IPv4 answer received.` and then `Public HTTP: 200 text response.` to confirm both steps of the public test.
+- Tool entries record elapsed milliseconds, local or HTTP origin, the tool name and result. The inventory line counts usable PCI rows, USB interfaces and firmware filesystem handles. A single device can have several interfaces. A partial scan means some handles were unavailable or omitted. Successful USB tools log listing length, bytes read or bytes written. Check the file or the answer separately.
 - The logger appends to an existing file, flushes complete lines and stops at 64 MiB or on I/O error. Hardware IDs and firmware addresses can appear. Tool arguments, prompts, replies, file contents, URLs and remote access tokens are excluded from the tool trace. A missing log disables recording. A hard reset can lose the final messages.
 
 ## Build from source

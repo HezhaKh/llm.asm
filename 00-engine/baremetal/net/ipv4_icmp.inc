@@ -164,6 +164,29 @@ net_ipv4_rx:
 
 .addr_ok:
 %ifdef X570E_DIRECT
+    ; A broadcast (notably another host's DHCP DISCOVER from 0.0.0.0)
+    ; cannot identify our next hop. Keep unicast learning so TCP and ICMP
+    ; replies do not recursively start ARP while handling a receive frame.
+    test r8d,r8d                        ; unicast to our nonzero IPv4 address
+    jz .no_learn
+    test byte [r12],1                   ; also reject Ethernet broadcasts
+    jnz .no_learn
+    cmp byte [net_dhcp_ok],1
+    jne .no_learn
+    mov eax,[r13+12]
+    test al,al                          ; 0/8
+    jz .no_learn
+    cmp al,127                          ; loopback
+    je .no_learn
+    cmp al,224                          ; multicast, reserved, limited broadcast
+    jae .no_learn
+    cmp eax,[net_ip]
+    je .no_learn
+    mov ecx,[net_mask]
+    not ecx
+    or ecx,[net_ip]
+    cmp eax,ecx                         ; our directed broadcast
+    je .no_learn
     push r8                             ; net_arp_update uses r8d for entry age
 %endif
     ; Learn sender MAC into ARP cache (local subnet -> src_ip, else -> gateway)
@@ -187,6 +210,7 @@ net_ipv4_rx:
 .dispatch:
 %ifdef X570E_DIRECT
     pop r8                              ; restore the unicast match for TCP/ICMP
+.no_learn:
 %endif
     movzx ecx,byte [r13+9]
     mov edi,[r13+12]                    ; src_ip (NBO)

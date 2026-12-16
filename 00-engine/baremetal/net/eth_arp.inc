@@ -372,6 +372,37 @@ net_arp_lookup:
     pop rbx
     ret
 
+%ifdef X570E_DIRECT
+; net_arp_invalidate(edi=destination IPv4, wire order). A timed-out
+; request can retry with fresh ARP for just its LAN peer or gateway.
+net_arp_invalidate:
+    test edi,edi
+    jz .ret
+    cmp edi,-1
+    je .ret
+    push rdi
+    push rcx
+    mov eax,[net_ip]
+    xor eax,edi
+    test eax,[net_mask]
+    jz .local
+    mov edi,[net_gw]
+.local:
+    lea rax,[net_arp_table]
+    mov ecx,ARP_TABLE_SIZE
+.scan:
+    cmp [rax],edi
+    jne .next
+    mov word [rax+10],0
+.next:
+    add rax,ARP_ENTRY_SIZE
+    loop .scan
+    pop rcx
+    pop rdi
+.ret:
+    ret
+%endif
+
 ; ----------------------------------------------------------------------------
 ; net_eth_send(rdi=dst_mac6, esi=ethertype_hbo, rdx=payload, ecx=len) -> eax=1/0
 ; ----------------------------------------------------------------------------
@@ -524,7 +555,11 @@ net_arp_resolve:
     jnz .ok
     call net_now_ms
     sub rax,r14
+%ifdef X570E_DIRECT
+    cmp rax,500                         ; 3 tries, up to 1.5 s total
+%else
     cmp rax,120
+%endif
     jb .wait
     inc ebx
     cmp ebx,3
@@ -768,6 +803,44 @@ net_print_status:
 %endif
     ret
 
+%ifdef X570E_DIRECT
+; After the SNP driver's initial port selection, allow the negotiated link
+; to settle for 250 ms before DHCP. Poll every 50 ms for at most 5 s.
+; No new firmware calls are needed beyond the driver's normal GetStatus.
+net_wait_link_ready:
+    push rbx
+    push r12
+    push r13
+    mov ebx,100
+    xor r12d,r12d
+.poll:
+    call net_link_status
+    test eax,eax
+    jz .down
+    inc r12d
+    cmp r12d,6
+    jae .done
+    jmp .tick
+.down:
+    xor r12d,r12d
+.tick:
+    dec ebx
+    jz .done                            ; use the last observed carrier state
+    call net_now_ms
+    lea r13,[rax+50]
+.wait:
+    pause
+    call net_now_ms
+    cmp rax,r13
+    jb .wait
+    jmp .poll
+.done:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+%endif
+
 ; ----------------------------------------------------------------------------
 ; net_stack_init() - Initializes NIC, ARP/TCP tables, acquires DHCP/static IP
 ; ----------------------------------------------------------------------------
@@ -834,7 +907,7 @@ net_stack_init:
 %ifdef X570E_DIRECT
     ; Return SNP ownership to ethernet_status even if there is no link or
     ; no DHCP lease. It reports the reason and shuts down for a clean retry.
-    call net_link_status
+    call net_wait_link_ready
     test eax,eax
     jz .ready
     call net_dhcp_acquire

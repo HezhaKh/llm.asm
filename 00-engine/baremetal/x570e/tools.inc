@@ -144,6 +144,9 @@ x570e_exec_tool:
     call .append
     lea rdi,[files_text]
     call .append
+%ifdef X570E_TRACE
+    call x570e_log_inventory
+%endif
     mov eax,1
     lea rsi,[tool_inventory]
     jmp .result
@@ -165,6 +168,12 @@ x570e_exec_tool:
     jae .invalid
     lea rdi,[ag_arg_val]
     call files_list
+%ifdef X570E_TRACE
+    cmp byte [files_ok],1
+    jne .file
+    lea rdi,[os_log_list_bytes]         ; size of the bounded listing text
+    call wm_trace_value
+%endif
     jmp .file
 .read:
     cmp dword [ag_arg_val_len],254
@@ -176,6 +185,16 @@ x570e_exec_tool:
     jz .cancel
     lea rdi,[ag_arg_val]
     call files_read
+%ifdef X570E_TRACE
+    cmp byte [files_ok],1
+    jne .file
+    mov rax,[files_size]                ; raw bytes before CRLF conversion
+    mov ecx,FILES_CAP
+    cmp rax,rcx
+    cmova rax,rcx
+    lea rdi,[os_log_read_bytes]
+    call wm_trace_value
+%endif
 .file:
     lea rsi,[files_text]
     movzx eax,byte [files_ok]
@@ -193,6 +212,15 @@ x570e_exec_tool:
     lea rdi,[ag_arg_name]
     lea rsi,[ag_arg_code]
     call save_text
+%ifdef X570E_TRACE
+    test eax,eax
+    jz .save_done
+    mov rax,[save_bytes]
+    lea rdi,[os_log_save_bytes]
+    call wm_trace_value
+    mov eax,1
+.save_done:
+%endif
     lea rsi,[save_result]
     jmp .result
 .fetch:

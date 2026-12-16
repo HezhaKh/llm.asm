@@ -75,6 +75,64 @@ x570e_log_tool:
 %endif
     ret
 
+%ifdef X570E_TRACE
+; Probe outcomes are independent of the overall tool dispatch status.
+; Use the rows actually retrieved, never the untrusted firmware count,
+; as the displayed number. No identifiers, paths or device strings.
+x570e_log_inventory:
+    push r14
+    sub rsp,192
+    mov rdi,rsp
+    lea r14,[rsp+190]
+    lea rsi,[os_log_pci_count]
+    call http_buf_puts
+    mov eax,[env_rows]
+    mov rcx,[env_count]
+    mov dl,[env_scan_ok]
+    call .field
+    lea rsi,[os_log_usb_count]
+    call http_buf_puts
+    mov eax,[peripheral_rows]
+    mov rcx,[peripheral_count]
+    mov dl,[peripheral_scan_ok]
+    call .field
+    lea rsi,[os_log_sfs_count]
+    call http_buf_puts
+    movzx eax,byte [files_boot_seen]
+    add eax,[files_nusb]
+    add eax,[files_ndisk]
+    mov rcx,[files_count]
+    mov dl,[files_scan_ok]
+    call .field
+    mov word [rdi],10                   ; LF, then NUL
+    mov rdi,rsp
+    call trace_puts
+    add rsp,192
+    pop r14
+    ret
+.field:
+    ; Failed enumeration or no usable rows among reported handles.
+    lea r8,[os_log_unavailable]
+    test dl,dl
+    jz .append
+    test rcx,rcx
+    jz .empty
+    test eax,eax
+    jz .append
+    ; Skipped, duplicate, unreadable or capped handles.
+    lea r8,[os_log_partial]
+    cmp rax,rcx
+    jne .append
+    lea r8,[os_log_ok]
+    jmp .append
+.empty:
+    lea r8,[os_log_none]
+.append:
+    call http_buf_u64
+    mov rsi,r8
+    jmp http_buf_puts
+%endif
+
 %macro OS_LOG_DATA 0
 x570e_os_exit: db '/exit',0
 x570e_os_null: db 'null',0
@@ -92,5 +150,14 @@ os_log_fail:    db ' failed',0
 os_log_parse:   db ' failed parse',0
 os_log_short:   db ' failed truncated',0
 os_log_limit:   db ' failed step-limit',0
+os_log_pci_count: db 'Inventory PCI rows=',0
+os_log_usb_count: db ' USB interfaces=',0
+os_log_sfs_count: db ' SFS volumes=',0
+os_log_none: db ' none',0
+os_log_partial: db ' partial',0
+os_log_unavailable: db ' unavailable',0
+os_log_list_bytes: db 'usb_list result bytes ',0
+os_log_read_bytes: db 'usb_read bytes read ',0
+os_log_save_bytes: db 'usb_save bytes written ',0
 %endif
 %endmacro

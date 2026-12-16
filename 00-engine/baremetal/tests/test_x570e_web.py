@@ -11,7 +11,7 @@ STUB = """
 bits 64
 default rel
 global web_fetch, web_result, web_request, wire, wire_len, chunk, mode, queries
-global server, addr, port, closes, request_len, opens
+global server, addr, port, closes, request_len, opens, web_parse_ipv4
 %define TCPC_EST 2
 %define TCPC_PEER_FIN 3
 section .text
@@ -125,6 +125,17 @@ class Web(unittest.TestCase):
         self.assertIn(b"\0", self.result.raw)
         self.assertTrue(self.result.value)
         return self.result.value
+
+    def test_dns_literal(self):
+        parse = self.asm.web_parse_ipv4
+        parse.argtypes = [C.c_char_p]
+        parse.restype = C.c_uint32
+        for text in ("10.0.0.1", "192.168.100.254", "1.1.1.1"):
+            self.assertEqual(parse(text.encode()), ipv4(text))
+        for invalid in (b"", b"1.2.3", b"1.2.3.4.", b"1..3.4", b"001.2.3.4",
+                        b"one.example", b"1.2.3.4:53", b"1.2.3.4.5", b"1.2.3.256",
+                        b" 1.2.3.4", b"1.2.3.4 ", b"1.2.3.4/"):
+            self.assertEqual(parse(invalid), 0, invalid)
 
     def test_request(self):
         self.assertIn(b"Welcome", self.fetch())

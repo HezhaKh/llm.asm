@@ -149,6 +149,17 @@ def exercise(screenshots=None):
                      b"inspect_os", b"app_list"):
             assert log.count(b" local tool " + name + b" ok\n") == 1, log
         assert log.count(b" local tool usb_save failed\n") == 1, log
+        # Cross-check against real OVMF responses and the one attached FAT volume.
+        pci = re.findall(r"(?m)^([0-9a-f]{4}:[0-9a-f]{4}) [0-9a-f]{6} ", devices["text"])
+        usb = re.findall(r"(?m)^([0-9a-f]{4}:[0-9a-f]{4})  [0-9a-f]{2} ", devices["text"])
+        assert pci and usb, devices
+        counts = f"Inventory PCI rows={len(pci)} ok USB interfaces={len(usb)} ok SFS volumes=1 ok\n"
+        assert log.count(counts.encode()) == 1, log
+        assert all(identifier.encode() not in log for identifier in pci + usb), log
+        for label, payload in ((b"usb_list result bytes ", listing["text"].encode()),
+                               (b"usb_read bytes read ", sample),
+                               (b"usb_save bytes written ", saved)):
+            assert log.count(label) == 1 and label + str(len(payload)).encode() + b"\n" in log, log
         private = (sample, b"NOTES.TXT", b"DENIED.TXT", b"Never write this.",
                    b"SAVED.TXT", b"New document", b"55ddff")
         assert all(item not in log for item in private), log

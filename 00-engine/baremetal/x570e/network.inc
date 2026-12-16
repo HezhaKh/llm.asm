@@ -22,6 +22,8 @@ wm_ethernet_init:
     jmp .log
 .ready:
     lea rdi,[wm_lease]
+    cmp dword [dns_manual],0
+    jne .log
     cmp dword [dns_server],0
     jne .log
     lea rdi,[wm_no_dns]
@@ -94,7 +96,7 @@ wm_net_probe:
     lea rsi,[wm_test_cmd]
     call tc_streq
     test eax,eax
-    jz .out
+    jz wm_dns_command
     call wm_ethernet_init
     test eax,eax
     jz .show
@@ -119,13 +121,57 @@ wm_net_probe:
 .out:
     ret
 
+; A local setting for networks whose advertised DNS is unavailable.
+; No queries are sent by this command. A disconnect clears the override.
+wm_dns_command:
+    lea rdi,[agent_input_buf]
+    lea rsi,[wm_dns_prefix]
+    call web_prefix
+    jne .other
+    cmp byte [rdi],' '
+    jne .usage
+    inc rdi
+    push rdi
+    call wm_ethernet_init
+    pop rdx
+    test eax,eax
+    jz .say
+    mov rdi,rdx
+    cmp dword [rdi],'auto'
+    jne .parse
+    cmp byte [rdi+4],0
+    jne .usage
+    xor eax,eax
+    jmp .apply
+.parse:
+    call web_parse_ipv4
+    call dns_check_peer
+    test eax,eax
+    jz .usage
+.apply:
+    mov [dns_manual],eax
+    call wm_net_status
+    jmp .handled
+.usage:
+    lea rdi,[wm_dns_help]
+.say:
+    call wm_chat_puts
+.handled:
+    mov eax,1
+    ret
+.other:
+    xor eax,eax
+    ret
+
 %macro WM_NETWORK_DATA 0
+wm_dns_prefix: db '/net dns',0
+wm_dns_help: db 'Use /net dns <IPv4> for this lease or /net dns auto to restore DHCP DNS.',10,0
 wm_test_cmd: db '/net test',0
 wm_test_url: db 'http://example.com/',0
 wm_test_ok: db 'Public HTTP check returned 200 from example.com.',0
 wm_lan_on: db '/lan on',0
 wm_lan_off: db '/lan off',0
-wm_wired: db '/net test checks public HTTP. LAN server off. /lan on to share on a trusted network.',10,0
+wm_wired: db '/net test checks public HTTP. /net dns <IPv4> or /net dns auto.',10,'LAN server off. /lan on to share on a trusted network.',10,0
 wm_server: db 'LAN server on port 8080. /lan off to stop. Token: ',0
 wm_no_token: db 'No secure token. Server remains off.',10,0
 wm_no_snp: db 'Ethernet: no usable UEFI SNP adapter.',10,0
@@ -133,5 +179,5 @@ wm_no_link: db 'Ethernet: cable link down.',10,0
 wm_no_dhcp: db 'Ethernet: no DHCP lease.',10,0
 wm_no_gateway: db 'Ethernet: no default gateway.',10,0
 wm_no_dns: db 'Ethernet: DHCP and route, no DNS.',10,0
-wm_lease: db 'Ethernet: DHCP, gateway and DNS ready.',10,0
+wm_lease: db 'Ethernet: DHCP lease, gateway and DNS configured.',10,0
 %endmacro

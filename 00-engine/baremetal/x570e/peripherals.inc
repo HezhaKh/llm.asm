@@ -12,6 +12,10 @@ peripheral_report:
     mov r12,rdi
     mov qword [peripheral_count],0
     mov qword [peripheral_handles],0
+%ifdef X570E_OS
+    mov dword [peripheral_rows],0
+    mov byte [peripheral_scan_ok],1     ; EFI_NOT_FOUND is an empty inventory
+%endif
     mov edi,BY_PROTOCOL
     lea rsi,[peripheral_guid]
     xor edx,edx
@@ -87,6 +91,9 @@ peripheral_report:
 .label:
     inc rsi
     call chat_append
+%ifdef X570E_OS
+    inc dword [peripheral_rows]         ; one valid descriptor per interface
+%endif
     jmp .advance
 .missing:
     mov rdi,r12
@@ -116,6 +123,9 @@ peripheral_report:
     chat_add peripheral_none
     jmp .end
 .unknown:
+%ifdef X570E_OS
+    mov byte [peripheral_scan_ok],0
+%endif
     chat_add peripheral_unavailable
 .end:
     lea rdi,[chat_temp]
@@ -194,4 +204,8 @@ peripheral_handles: resq 1
 peripheral_io: resq 1
 peripheral_desc: resb 18
 peripheral_number: resb 5
+%ifdef X570E_OS
+peripheral_rows: resd 1
+peripheral_scan_ok: resb 1
+%endif
 %endmacro

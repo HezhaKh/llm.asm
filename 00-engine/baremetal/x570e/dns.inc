@@ -1,63 +1,108 @@
-; One outstanding DNS A/IN request on the desktop's existing IPv4 stack.
-; No listener, search domains, caching, EDNS, or resolver outside the lease.
+; One outstanding DNS A/IN request on the desktop IPv4 stack. Query only
+; lease resolvers or the address the user entered locally for this lease.
 ; The HTTP caller applies its public-address policy to the returned address.
-
-%define DNS_WAIT_MS 1500
+%define DNS_WAIT_MS 2000
 %define DNS_TRIES   2
 
+; EAX = candidate, returns EAX = allowed resolver or zero. LAN DNS is valid.
+dns_check_peer:
+    test al,al
+    jz .bad
+    cmp al,127
+    je .bad
+    cmp al,224
+    jae .bad
+    cmp eax,[net_ip]
+    je .bad
+    mov ecx,[net_mask]
+    not ecx
+    or ecx,[net_ip]
+    cmp eax,ecx
+    je .bad
+    ret
+.bad:
+    xor eax,eax
+    ret
+
 ; RDI = NUL-terminated ASCII hostname. EAX = IPv4 in wire order, or zero.
+; Keep DHCP configuration immutable across retries. A late response from
+; a previous peer must not satisfy a new transaction.
 dns_resolve:
     cmp byte [dns_waiting],0
     jne .unavailable
+    lea rax,[dns_bad_peer]
+    mov [dns_detail],rax
     cmp byte [net_up],1
     jne .unavailable
     cmp byte [net_dhcp_ok],1
     jne .unavailable
     cmp dword [net_ip],0
     je .unavailable
-    ; Private LAN resolvers are common. Never query self, loopback, a
-    ; multicast address, or the subnet broadcast address.
-    mov eax,[dns_server]
-    test al,al
-    jz .unavailable
-    cmp al,127
-    je .unavailable
-    cmp al,224
-    jae .unavailable
-    cmp eax,[net_ip]
-    je .unavailable
-    mov ecx,[net_mask]
-    not ecx
-    or ecx,[net_ip]
-    cmp eax,ecx
-    je .unavailable
     call dns_build
     test eax,eax
     jz .unavailable
     push rbx
     push r12
+    push r13
+%ifdef X570E_OS
+    ; Drain frames accumulated during generation or the local approval wait.
+    ; No HTTP dispatch or model reentry while a tool is in progress.
+    call net_poll_rx_only
+%endif
     mov dword [dns_answer],0
-    ; Use independent random bits for the transaction ID and local port.
     mov eax,1
     cpuid
     bt ecx,30
-    jnc .done
+    jnc .entropy
+    mov ebx,DNS_TRIES
+.round:
+    xor r13d,r13d
+.peer:
+    mov eax,[dns_manual]
+    lea rdi,[dns_log_manual]
+    test eax,eax
+    jnz .validate
+    mov eax,[dns_server]
+    lea rdi,[dns_log_first]
+    test r13d,r13d
+    jz .validate
+    mov eax,[dns_secondary]
+    lea rdi,[dns_log_second]
+.validate:
+    call dns_check_peer
+    test eax,eax
+    jz .next
+    mov [dns_peer],eax
+%ifdef X570E_OS
+    ; Fixed messages only. Never record hostnames, IP addresses or payloads.
+    call trace_puts
+    mov eax,[dns_peer]
+    xor eax,[net_ip]
+    test eax,[net_mask]
+    lea rdi,[dns_log_lan]
+    lea rax,[dns_log_route]
+    cmovnz rdi,rax
+    call trace_puts
+%endif
     mov ecx,10
 .random:
     rdrand eax
     jc .ready
     pause
     loop .random
+.entropy:
+    lea rax,[dns_random_error]
+    mov [dns_detail],rax
     jmp .done
 .ready:
     mov [dns_query],ax
     shr eax,16
     or ax,0xc000
     mov [dns_port],ax
-    mov ebx,DNS_TRIES
-    mov byte [dns_waiting],1
-.send:
-    mov edi,[dns_server]
+    mov byte [dns_terminal],0
+    lea rax,[dns_no_reply]
+    mov [dns_detail],rax
+    mov edi,[dns_peer]
     movzx esi,word [dns_port]
     mov edx,53
     lea rcx,[dns_query]
@@ -65,23 +110,51 @@ dns_resolve:
     xor r9d,r9d
     call net_udp_send
     test eax,eax
-    jz .done
+    jnz .sent
+    lea rax,[dns_send_error]
+    mov [dns_detail],rax
+    jmp .refresh
+.sent:
+    ; Transmission is synchronous. SNP receives only when we explicitly poll.
+    mov byte [dns_waiting],1
     call net_now_ms
     mov r12,rax
 .wait:
     call net_poll_rx_only
     cmp byte [dns_waiting],0
-    je .done
+    je .result
     call net_now_ms
     sub rax,r12
     pause
     cmp rax,DNS_WAIT_MS
     jb .wait
+    mov byte [dns_waiting],0
+.refresh:
+    mov edi,[dns_peer]
+    call net_arp_invalidate
+.result:
+%ifdef X570E_OS
+    mov rdi,[dns_detail]
+    call trace_puts
+    lea rdi,[dns_log_lf]
+    call trace_puts
+%endif
+    cmp byte [dns_terminal],0           ; A, NXDOMAIN or no A record
+    jne .done
+.next:
+    cmp dword [dns_manual],0
+    jne .retry
+    inc r13d
+    cmp r13d,2
+    jb .peer
+.retry:
     dec ebx
-    jnz .send
+    jnz .round
 .done:
     mov byte [dns_waiting],0
+    mov dword [dns_peer],0
     mov eax,[dns_answer]
+    pop r13
     pop r12
     pop rbx
     ret
@@ -168,7 +241,7 @@ dns_build:
 dns_rx:
     cmp byte [dns_waiting],1
     jne .ret
-    cmp edi,[dns_server]
+    cmp edi,[dns_peer]
     jne .ret
     cmp esi,[net_ip]
     jne .ret
@@ -178,8 +251,6 @@ dns_rx:
     jne .ret
     cmp eax,8+12
     jb .ret
-    cmp eax,8+512
-    ja .ret
     push rbx
     push rbp
     push r12
@@ -188,6 +259,15 @@ dns_rx:
     push r15
     lea r12,[rdx+8]                     ; DNS header
     lea r13,[rdx+rax]                   ; packet end, exclusive
+    mov r10w,[dns_query]
+    cmp [r12],r10w
+    jne .drop
+    lea r10,[dns_length_error]
+    mov [dns_detail],r10
+    cmp eax,8+512
+    ja .drop
+    lea r10,[dns_checksum]
+    mov [dns_detail],r10
     cmp word [rdx+6],0                   ; UDP checksum optional on IPv4
     je .header
     mov r8d,eax
@@ -197,10 +277,11 @@ dns_rx:
     test ax,ax
     jnz .drop
 .header:
-    mov ax,[dns_query]
-    cmp [r12],ax
-    jne .drop
+    lea rax,[dns_invalid]
+    mov [dns_detail],rax
     mov al,[r12+2]
+    test al,2
+    jnz .truncated
     and al,0xfa                         ; QR=1, standard opcode, not truncated
     cmp al,0x80
     jne .drop
@@ -225,8 +306,9 @@ dns_rx:
     mov ecx,[dns_wanted_len]
     repe cmpsb
     jne .drop
-    test byte [r12+3],15                ; RCODE
-    jnz .negative
+    mov al,[r12+3]
+    and al,15                           ; RCODE after validating the question
+    jnz .rcode
     mov r15d,8                          ; at most eight in-packet CNAME links
 .search:
     movzx ebx,word [r12+6]              ; answer section only
@@ -266,8 +348,12 @@ dns_rx:
     jne .next
     cmp edx,4
     jne .drop
+    cmp dword [rsi+10],0
+    je .null_answer
+    lea rax,[dns_ok]
+    mov [dns_detail],rax
     mov eax,[rsi+10]
-    jmp .complete
+    jmp .terminal
 .alias:
     dec r15d
     js .drop
@@ -284,7 +370,39 @@ dns_rx:
     mov rsi,rbp
     dec ebx
     jnz .record
+    jmp .negative
+.truncated:
+    lea rax,[dns_length_error]
+    mov [dns_detail],rax
+    jmp .drop
+.null_answer:
+    lea rax,[dns_zero_a]
+    mov [dns_detail],rax
+    xor eax,eax
+    jmp .terminal
 .negative:
+    lea rax,[dns_no_a]
+    mov [dns_detail],rax
+    xor eax,eax
+.terminal:
+    mov byte [dns_terminal],1
+    jmp .complete
+.rcode:
+    cmp al,3
+    jne .temporary
+    lea rax,[dns_nxdomain]
+    mov [dns_detail],rax
+    xor eax,eax
+    jmp .terminal
+.temporary:
+    lea rdx,[dns_other_error]
+    lea rcx,[dns_servfail]
+    cmp al,2
+    cmove rdx,rcx
+    lea rcx,[dns_refused]
+    cmp al,5
+    cmove rdx,rcx
+    mov [dns_detail],rdx
     xor eax,eax
 .complete:
     mov [dns_answer],eax
@@ -369,12 +487,38 @@ dns_name:
 
 %macro DNS_DATA 0
 dns_header: dw 0,1,0x0100,0,0,0         ; RD, one question
+dns_log_first:   db 'DNS lease 1 ',0
+dns_log_second:  db 'DNS lease 2 ',0
+dns_log_manual:  db 'DNS manual ',0
+dns_log_lan:     db 'on-link: ',0
+dns_log_route:   db 'via gateway: ',0
+dns_log_lf:      db 10,0
+dns_bad_peer:    db 'No usable IPv4 DNS server.',0
+dns_random_error: db 'DNS random generator unavailable.',0
+dns_send_error:  db 'DNS send failed (ARP or transmit).',0
+dns_no_reply:    db 'DNS timed out waiting for a reply.',0
+dns_checksum:    db 'DNS reply checksum failed.',0
+dns_invalid:     db 'DNS reply malformed or mismatched.',0
+dns_length_error: db 'DNS reply oversized or truncated. UDP only.',0
+dns_zero_a:      db 'DNS returned 0.0.0.0 (unusable address).',0
+dns_nxdomain:    db 'DNS NXDOMAIN (name not found).',0
+dns_no_a:        db 'DNS returned no IPv4 address.',0
+dns_servfail:    db 'DNS server failure (SERVFAIL).',0
+dns_refused:     db 'DNS server refused the request.',0
+dns_other_error: db 'DNS server returned an error.',0
+dns_ok:          db 'IPv4 answer received.',0
 %endmacro
 
 %macro DNS_BSS 0
+; The DHCP parser copies each resolver pair as one qword.
 dns_server:     resd 1
-dns_offer:      resd 1
-dns_option:     resd 1
+dns_secondary:  resd 1
+dns_offer:      resd 2
+dns_option:     resd 2
+dns_manual:     resd 1
+dns_peer:       resd 1
+dns_terminal:   resb 1
+dns_detail:     resq 1
 dns_answer:     resd 1
 dns_length:     resd 1
 dns_wanted_len: resd 1

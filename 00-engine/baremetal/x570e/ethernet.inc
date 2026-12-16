@@ -41,7 +41,21 @@ ethernet_status:
     call .address
     chat_add eth_dns
     mov esi,[dns_server]
+    cmp dword [dns_manual],0
+    je .lease_dns
+    mov esi,[dns_manual]
     call .address
+    chat_add eth_manual
+    jmp .addresses_done
+.lease_dns:
+    call .address
+    mov esi,[dns_secondary]
+    test esi,esi
+    jz .addresses_done
+    chat_add eth_dns2
+    mov esi,[dns_secondary]
+    call .address
+.addresses_done:
     mov byte [eth_state],4              ; no default gateway
     cmp dword [net_gw],0
     je .no_route
@@ -103,6 +117,9 @@ ethernet_stop:
     mov dword [net_mask],0
     mov dword [net_gw],0
     mov dword [dns_server],0
+    mov dword [dns_secondary],0
+    mov dword [dns_manual],0
+    mov dword [dns_peer],0
     ret
 
 %ifdef X570E_INTEL
@@ -160,6 +177,8 @@ eth_dhcp:        db 'DHCP on ',0
 eth_ip:          db 10,'IPv4     ',0
 eth_gateway:     db 10,'Gateway  ',0
 eth_dns:         db 10,'DNS      ',0
+eth_dns2:        db 10,'DNS 2    ',0
+eth_manual:      db ' (manual)',0
 eth_lf:          db 10,0
 eth_none:        db 'none',0
 eth_route_error: db 10,'Offline. No default gateway.',10,0
