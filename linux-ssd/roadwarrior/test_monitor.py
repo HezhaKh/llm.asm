@@ -93,13 +93,47 @@ class MonitorTest(unittest.TestCase):
             m.benchmark()
         self.assertFalse(m.HISTORY.exists())
 
+    def test_workloads(self):
+        for workload in m.WORKLOADS:
+            m.benchmark(256, workload)
+            request = self.api.requests[-1]
+            self.assertEqual(request["messages"][0]["content"], m.benchmark_prompt(workload))
+            self.assertEqual(request["max_tokens"], 256)
+        self.assertGreater(len(m.benchmark_prompt("long")), 18000)
+        self.assertEqual([r["workload"] for r in m.history()], list(m.WORKLOADS))
+        self.assertNotRegex(m.HISTORY.read_text(), "stargazing|Station|integers")
+        rows = m.history()
+        rows[0].pop("workload")
+        rows[1]["workload"] = "private"
+        m.HISTORY.write_text(json.dumps(rows))
+        self.assertEqual([r["workload"] for r in m.history()], ["count", "long"])
+        with self.assertRaises(ValueError):
+            m.benchmark(128, "invalid")
+
+    def test_console_gpu(self):
+        device = Path("/sys/devices/pci0000:00/0000:00:03.1/0000:0c:00.0")
+        with patch.object(Path, "resolve", autospec=True, return_value=device) as resolve:
+            self.assertTrue(m.console_gpu("00000000:0C:00.0"))
+            resolve.assert_called_once_with(Path("/sys/class/graphics/fb0/device"), strict=True)
+            self.assertTrue(m.console_gpu("0000:0c:00.0"))
+            for bus in ("0000:00:03.1", "0001:0c:00.0", "00010000:0c:00.0", "0000:0c:00.1", "0c:00.0", None):
+                self.assertFalse(m.console_gpu(bus))
+            resolve.return_value = Path("/sys/devices/platform/simple-framebuffer.0")
+            self.assertFalse(m.console_gpu("00000000:0C:00.0"))
+            resolve.side_effect = FileNotFoundError
+            self.assertFalse(m.console_gpu("00000000:0C:00.0"))
+
     def test_sanitized_sample(self):
-        raw = ("NVIDIA RTX 3080, 0x221610DE, 100, 10240, 2, 48, N/A, Enabled\n"
-               "NVIDIA RTX PRO 5000, 0x2BB310DE, 28000, 49152, 65, 62, 188, Disabled")
+        raw = ("NVIDIA RTX 3080, 0x221610DE, 00000000:0C:00.0, 100, 10240, 2, 48, N/A, Disabled\n"
+               "NVIDIA RTX PRO 5000, 0x2BB310DE, 00000000:0A:00.0, 28000, 49152, 65, 62, 188, Disabled")
         m.HISTORY.write_text('[{"model":"qwen36","utc":"2026-01-01","output":"private","content":"secret"}]')
-        with patch.object(m.subprocess, "check_output", return_value=raw):
+        with patch.object(m.subprocess, "check_output", return_value=raw) as smi, \
+                patch.object(Path, "resolve", return_value=Path("/sys/devices/0000:0c:00.0")):
             snap = m.Sampler().sample()
-        self.assertTrue(snap["gpus"][1]["display"])
+        self.assertIn("pci.bus_id", smi.call_args.args[0][1])
+        self.assertEqual([(g["console"], g["display"]) for g in snap["gpus"]], [(False, False), (True, False)])
+        self.assertIn("Linux console (fb0)  NVIDIA display flag off", m.terminal(snap))
+        self.assertNotIn("00000000:0C:00.0", json.dumps(snap))
         self.assertEqual(snap["mtp_pct"], 75)
         self.assertEqual(snap["generated"], 9)
         self.assertIn("RTX PRO 5000", m.terminal(snap))

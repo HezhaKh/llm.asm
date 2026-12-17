@@ -22,8 +22,11 @@ needs Internet access, about 23.4 GB of downloads including Oh My Pi (OMP),
 and at least 28 GiB free on the SSD. The installer checks the PCI ID, hardware,
 disk space and SHA-256 hashes before switching inference. Your Qwen3.5 Q8 file
 stays on disk. Run `bash rw/upgrade` again to resume an interrupted model download.
-A pre-staged offline copy with the `assets` directory beside `upgrade` works
-with `bash upgrade` from that directory, including on a noexec USB mount.
+For an offline package, run `bash upgrade` from the package directory, including
+on a noexec USB mount. The launcher checks for the offline guide, model files
+or runtime archives. Screenshots in a Git checkout don't trigger offline mode.
+Use `bash upgrade qwen36` to choose online mode explicitly. To use a specific
+offline directory, run `bash upgrade qwen36 /path/to/assets`.
 
 You can inspect the plan or install just the manager over your existing
 assembly engine with no extra model downloads.
@@ -38,6 +41,7 @@ runs the selected model at boot as `llm-asm`. Switching first unloads the
 previous model. If the new service fails the on-device generation check,
 the controller restores the prior selection. A customized chat executable
 is preserved. Run `qwen-rw` to ensure you are using the updated client.
+The stock login message changes to a short command guide. Custom messages stay intact.
 
 ## Profiles
 
@@ -53,6 +57,10 @@ identifies the 48 GB PRO by PCI device ID and exposes its UUID to CUDA.
 Within that process only, CUDA0 means the PRO regardless of the physical
 slot. It disables layer splitting and checks the inference process against
 the GPU inventory during activation. Keep the monitor connected to the 3080.
+On a Linux text console, NVIDIA can report its display flag as disabled.
+`roadwarrior advisor` and the monitors separately match the PCI address of
+the Linux framebuffer (`fb0`) to identify the console GPU. This identifies the
+GPU that owns the console even when monitor power or cable status is unknown.
 
 The [Mac benchmark](https://github.com/Hamid-K/LLM-Roadwarrior#m5-max-benchmarks)
 uses 128 GB unified memory. Its model speeds and million-token memory figures
@@ -81,6 +89,8 @@ and [stock Qwen4](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/3491e7
 | `roadwarrior watch` | Monitor VRAM, GPU utilization, rates and queue in the terminal |
 | `roadwarrior dashboard` | Run the read-only web monitor on 127.0.0.1 port 18799 |
 | `roadwarrior bench` | Warm up, run a short prompt and save local timings |
+| `roadwarrior bench --workload prose --tokens 256` | Measure ordinary writing with a short prompt |
+| `roadwarrior bench --workload long --tokens 256` | Measure a longer synthetic weather report prompt |
 | `roadwarrior agent` | Wire and launch the dedicated OMP coding profile |
 
 Inside chat, use `/rw` for the menu. `/think off`, `/think low`,
@@ -99,10 +109,14 @@ Qwen3.5 profile uses the chat client's own tools and doesn't support OMP.
 
 ## Measure and troubleshoot
 
-The benchmark warms the model then requests a number sequence. This repetitive
-prompt can favor multi-token prediction (MTP), which checks proposed tokens
-against the main model. The dashboard distinguishes server timings from
-streaming estimates. It records counts and rates without prompts or replies
+The default benchmark warms the model then requests a number sequence. This
+repetitive prompt can favor multi-token prediction (MTP), which checks proposed
+tokens against the main model. The `prose` and `long` workloads use fixed
+synthetic prompts. The CUDA benchmarks disable thinking and prompt caching.
+Use the same workload and token limit for each comparison. For a comparison
+with the assembly engine use the stream estimate, since that engine omits
+server timings. The dashboard distinguishes the two measurements.
+The benchmark records workload names, counts and rates without prompts or replies
 under `~/.local/state/roadwarrior/bench.json`. Use the terminal monitor on a
 console-only machine. A browser on another computer requires an existing SSH
 tunnel to the local dashboard. Both services listen only on loopback.

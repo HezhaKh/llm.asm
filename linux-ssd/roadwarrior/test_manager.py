@@ -13,9 +13,10 @@ import roadwarrior as rw
 
 
 UUID = "GPU-01234567-8901-2345-6789-0123456789ab"
-PRO = [UUID, "0x2BB310DE", "48960", "47930", "NVIDIA RTX PRO 5000 Blackwell", "580.196.07", "Disabled"]
+PRO = [UUID, "0x2BB310DE", "48960", "47930", "NVIDIA RTX PRO 5000 Blackwell",
+       "580.196.07", "Disabled", "00000000:0B:00.0"]
 DISPLAY = ["GPU-11111111-1111-1111-1111-111111111111", "0x221610DE", "10240",
-           "9800", "NVIDIA GeForce RTX 3080", "580.196.07", "Enabled"]
+           "9800", "NVIDIA GeForce RTX 3080", "580.196.07", "Disabled", "00000000:0C:00.0"]
 
 
 class Management(unittest.TestCase):
@@ -29,9 +30,35 @@ class Management(unittest.TestCase):
         self.assertEqual(profiles.pro([DISPLAY, PRO]), UUID)
         self.assertEqual(profiles.pro([PRO, DISPLAY]), UUID)
         for bad in ([], [DISPLAY], [PRO, PRO], [PRO[:2] + ["12000"] + PRO[3:]],
-                    [PRO[:5] + ["550.54", "Disabled"]], [["0"] + PRO[1:]]):
+                    [PRO[:5] + ["550.54"] + PRO[6:]], [["0"] + PRO[1:]]):
             with self.assertRaises(RuntimeError):
                 profiles.pro(bad)
+
+    def test_advisor_console(self):
+        with (patch.object(rw, "inventory", return_value=[DISPLAY, PRO]),
+              patch("monitor.console_gpu", side_effect=lambda bus: bus == DISPLAY[-1]),
+              patch.object(rw, "board", return_value="Actual board"),
+              redirect_stdout(io.StringIO()) as output):
+            rw.advisor()
+        text = output.getvalue()
+        self.assertIn("Actual board", text)
+        self.assertIn("0C:00.0    Linux console (fb0)    NVIDIA display flag Disabled", text)
+        self.assertIn("0B:00.0    Inference", text)
+        self.assertIn("MemAvailable:", text)
+
+    def test_only_stock_greeting_changes(self):
+        path = self.temp / "motd"
+        config = (Path(__file__).resolve().parents[1] / "build/configure").read_text()
+        default = config.split("cat >/etc/motd <<'EOF'\n")[1].split("EOF\n")[0].encode()
+        with patch.object(rw, "MOTD", path):
+            rw.update_greeting()
+            self.assertFalse(path.exists())
+            path.write_bytes(default + b"MOTD customized")
+            rw.update_greeting()
+            self.assertEqual(path.read_bytes(), default + b"MOTD customized")
+            path.write_bytes(default)
+            rw.update_greeting()
+            self.assertEqual(path.read_bytes(), rw.GREETING)
 
     def test_process(self):
         rows = f"5, {DISPLAY[0]}, 300\n123, {UUID}, 23142\n"

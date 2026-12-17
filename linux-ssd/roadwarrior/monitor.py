@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,24 @@ HISTORY = Path.home() / ".local/state/roadwarrior/bench.json"
 FIELDS = ("requested", "input", "cached", "output", "ttft_ms", "prefill", "decode",
           "stream_estimate", "mtp_pct", "drafted", "accepted", "elapsed_s")
 LIMIT = 256 * 1024
+WORKLOADS = ("count", "prose", "long")
+
+
+def benchmark_prompt(workload):
+    """Fixed prompts keep comparisons repeatable without using any local files."""
+    if workload == "count":
+        return "List the integers from 1 to 5000 in order, separated by commas. No explanation."
+    if workload == "prose":
+        return ("Write a 600-word field guide for a new astronomer planning a winter night of "
+                "stargazing in a dark rural area. Explain how to find suitable targets, adapt "
+                "to the dark and keep equipment clear of dew. Write in continuous prose.")
+    if workload == "long":
+        records = (f"Station {i:03}: elevation {i * 13 % 1733} m, temperature {i * 17 % 34} C, "
+                   f"rainfall {i * 23 % 91} mm." for i in range(384))
+        return ("Here are synthetic daily weather readings.\n" + "\n".join(records)
+                + "\nWrite a detailed 600-word weather report for the region. Compare specific "
+                "low and high stations and explain what cannot be inferred from one day.")
+    raise ValueError("Unknown workload")
 
 
 def number(value):
@@ -68,8 +87,23 @@ def metrics():
                 mtp_pct=pct(accepted, drafted))
 
 
+def console_gpu(bus_id):
+    """Match the Linux fb0 device to a PCI address, independently of NVML."""
+    if not isinstance(bus_id, str):
+        return False
+    # NVIDIA prints an eight-digit domain. Linux uses four digits in sysfs.
+    addr = re.fullmatch(r"(?:0000)?([0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7])", bus_id.strip().lower())
+    if not addr:
+        return False
+    try:
+        return Path("/sys/class/graphics/fb0/device").resolve(strict=True).name.lower() == addr[1]
+    except (OSError, RuntimeError):
+        return False
+
+
 def gpus():
-    fields = "name,pci.device_id,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw,display_active"
+    fields = ("name,pci.device_id,pci.bus_id,memory.used,memory.total,utilization.gpu,"
+              "temperature.gpu,power.draw,display_active")
     try:
         raw = subprocess.check_output(["/usr/bin/nvidia-smi", "--query-gpu=" + fields,
                                        "--format=csv,noheader,nounits"], timeout=3,
@@ -78,9 +112,9 @@ def gpus():
         return []
     cards = []
     for row in csv.reader(raw.splitlines(), skipinitialspace=True):
-        if len(row) != 8:
+        if len(row) != 9:
             continue
-        name, pci, *values, display = row
+        name, pci, bus_id, *values, display = row
         if pci.lower() == "0x2bb310de":
             label = "RTX PRO 5000"
         elif "RTX 3080" in name:
@@ -89,7 +123,7 @@ def gpus():
             continue
         used, total, busy, temp, watts = map(number, values)
         cards.append(dict(name=label, used=used, total=total, busy=busy, temp=temp, watts=watts,
-                          display=display.lower() in ("enabled", "yes", "active", "1")))
+                          console=console_gpu(bus_id), display=display.lower() in ("enabled", "yes", "active", "1")))
     return sorted(cards, key=lambda c: c["name"] != "RTX PRO 5000")
 
 
@@ -103,7 +137,9 @@ def history():
             if item["model"] in MODELS:
                 stamp = datetime.fromisoformat(item["utc"]).isoformat(timespec="seconds")
                 values = {k: number(item.get(k)) for k in FIELDS}
-                rows.append(dict(utc=stamp, model=item["model"], **values))
+                workload = item.get("workload", "count")
+                if workload in WORKLOADS:
+                    rows.append(dict(utc=stamp, model=item["model"], workload=workload, **values))
         return rows
     except (OSError, ValueError, TypeError, KeyError):
         return []
@@ -197,9 +233,10 @@ def fmt(n, unit=""):
     return "—" if n is None else f"{n:,.1f}{unit}"
 
 
-def benchmark(tokens=128):
+def benchmark(tokens=128, workload="count"):
     if not 8 <= tokens <= 2048:
         raise ValueError("Choose between 8 and 2048 output tokens")
+    prompt = benchmark_prompt(workload)
     model = model_id()
     if not model:
         raise RuntimeError("Start a local Qwen model before benchmarking")
@@ -207,14 +244,15 @@ def benchmark(tokens=128):
         raise RuntimeError("Wait for the active request to finish before benchmarking")
     print(f"Warming {model} on 127.0.0.1:8080 …", flush=True)
     stream(model, 8, "Say hello in one short sentence.")
-    result = stream(model, tokens, "List the integers from 1 to 5000 in order, separated by commas. No explanation.")
-    result.update(model=model, utc=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    result = stream(model, tokens, prompt)
+    result.update(model=model, workload=workload, utc=datetime.now(timezone.utc).isoformat(timespec="seconds"))
     HISTORY.parent.mkdir(parents=True, exist_ok=True)
     rows = history()[-49:] + [result]
     with tempfile.NamedTemporaryFile("w", dir=HISTORY.parent, delete=False) as tmp:
         json.dump(rows, tmp, indent=2, allow_nan=False)
     os.replace(tmp.name, HISTORY)
-    print(f"{model} · {result['output']} output tokens · first text {fmt(result['ttft_ms'], ' ms')}")
+    print(f"{model} · {workload} · {fmt(result['input'])} input · {result['output']} output tokens"
+          f" · first text {fmt(result['ttft_ms'], ' ms')}")
     print(f"Server prefill {fmt(result['prefill'], ' tok/s')}   decode {fmt(result['decode'], ' tok/s')}")
     print(f"Stream estimate {fmt(result['stream_estimate'], ' tok/s')}   MTP acceptance {fmt(result['mtp_pct'], '%')}")
     print(f"Saved {HISTORY}")
@@ -231,12 +269,15 @@ def terminal(data):
     for card in data["gpus"]:
         mem = [fmt(card[k] / 1024 if card[k] is not None else None) for k in ("used", "total")]
         lines.append(f"{card['name']:14}  {' / '.join(mem)} GiB  {fmt(card['busy'], '%')}  "
-                     f"{fmt(card['temp'], '°C')}  {fmt(card['watts'], ' W')}" + ("  Display" if card["display"] else ""))
+                     f"{fmt(card['temp'], '°C')}  {fmt(card['watts'], ' W')}")
+        console = "Linux console (fb0)  " if card["console"] else ""
+        lines.append(f"                {console}NVIDIA display flag {'on' if card['display'] else 'off'}")
     if not data["gpus"]:
         lines.append("GPU telemetry unavailable")
-    lines.extend(["", "Recent benchmarks    Server decode    Stream estimate"])
+    lines.extend(["", "Model         Test     Server decode    Stream estimate"])
     for row in reversed(data["history"]):
-        lines.append(f"{row['model']:17}    {fmt(row['decode'], ' tok/s'):17}{fmt(row['stream_estimate'], ' tok/s')}")
+        lines.append(f"{row['model']:14}{row['workload']:9}{fmt(row['decode'], ' tok/s'):17}"
+                     f"{fmt(row['stream_estimate'], ' tok/s')}")
     return "\n".join(lines)
 
 
@@ -338,8 +379,8 @@ td:first-child,th:first-child{text-align:left;padding-left:0}footer{margin:28px 
 <polyline id="trace" stroke="#6ce9c9" stroke-width="2" fill="none" vector-effect="non-scaling-stroke"/></svg>
 <div class="line"><p>Last 30 samples · estimated from server counters</p><p id="scale"></p></div>
 <div class="line"><h2>Hardware</h2><p id="host"></p></div><div id="cards"></div>
-<div class="line"><h2>Recent benchmarks</h2><small>Short prompts · tok/s</small></div>
-<div style="overflow:auto"><table><thead><tr><th>Local time</th><th>Model</th><th>Output</th><th>First text</th><th>Prefill</th><th>Decode</th><th>Stream est.</th><th>MTP</th></tr></thead><tbody id="runs"></tbody></table></div>
+<div class="line"><h2>Recent benchmarks</h2><small>Rates in tokens per second</small></div>
+<div style="overflow:auto"><table><thead><tr><th>Local time</th><th>Model</th><th>Test</th><th>Input</th><th>Output</th><th>First text</th><th>Prefill</th><th>Decode</th><th>Stream est.</th><th>MTP</th></tr></thead><tbody id="runs"></tbody></table></div>
 <p id="empty"></p><footer><span>Read only · 127.0.0.1:8080</span><span>— means unavailable</span></footer>
 </main>
 <script>
@@ -365,14 +406,15 @@ function draw(s){
   set('cards',s.gpus.length?'':'GPU telemetry unavailable');
   for(const g of s.gpus){
     const box=add($('cards'),'article',''), title=add(box,'div','');title.className='line';
-    add(title,'b',g.name);add(title,'small',g.display?'Display active':'Display inactive');
+    add(title,'b',g.name);
+    add(title,'small',(g.console?'Linux console (fb0) · ':'')+'NVIDIA display flag '+(g.display?'on':'off'));
     if(g.total&&g.used!=null){const bar=add(box,'progress','');bar.max=g.total;bar.value=g.used;bar.setAttribute('aria-label','Video memory used');add(box,'p',fmt(g.used/1024)+' / '+fmt(g.total/1024,' GiB VRAM'))}
     add(box,'p',fmt(g.busy,'% load')+'   ·   '+fmt(g.temp,' °C')+'   ·   '+fmt(g.watts,' W'));
   }
   set('runs','');set('empty',s.history.length?'':'No local benchmark recorded yet.');
   for(const r of s.history.reverse()){
     const tr=add($('runs'),'tr','');
-    for(const v of [new Date(r.utc).toLocaleString(),r.model,fmt(r.output),fmt(r.ttft_ms,' ms'),fmt(r.prefill),fmt(r.decode),fmt(r.stream_estimate),fmt(r.mtp_pct,'%')])add(tr,'td',v)
+    for(const v of [new Date(r.utc).toLocaleString(),r.model,r.workload,fmt(r.input),fmt(r.output),fmt(r.ttft_ms,' ms'),fmt(r.prefill),fmt(r.decode),fmt(r.stream_estimate),fmt(r.mtp_pct,'%')])add(tr,'td',v)
   }
 }
 async function refresh(){

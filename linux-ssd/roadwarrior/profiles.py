@@ -75,16 +75,16 @@ PROFILES = {
 def inventory():
     result = subprocess.check_output([
         "/usr/bin/nvidia-smi",
-        "--query-gpu=uuid,pci.device_id,memory.total,memory.free,name,driver_version,display_active",
+        "--query-gpu=uuid,pci.device_id,memory.total,memory.free,name,driver_version,display_active,pci.bus_id",
         "--format=csv,noheader,nounits"], text=True, timeout=30)
     return list(csv.reader(result.splitlines(), skipinitialspace=True))
 
 
 def pro(cards):
-    matches = [c for c in cards if len(c) == 7 and c[1].lower() == "0x2bb310de"]
+    matches = [c for c in cards if len(c) == 8 and c[1].lower() == "0x2bb310de"]
     if len(matches) != 1:
         raise RuntimeError("Expected exactly one RTX PRO 5000 Blackwell (10de:2bb3). Check nvidia-smi.")
-    uuid, _, total, _, name, driver, _ = matches[0]
+    uuid, _, total, _, name, driver, _, _ = matches[0]
     if not re.fullmatch(r"GPU-[a-fA-F0-9]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", uuid):
         raise RuntimeError("Expected a physical NVIDIA GPU UUID.")
     if "RTX PRO 5000" not in name or not (44 * 1024 <= int(total) <= 50 * 1024):

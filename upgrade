@@ -1,24 +1,48 @@
 #!/usr/bin/env bash
 # In-place update for the Ubuntu llm.asm SSD. No partition or boot changes.
+upgrade_options() {
+    if (( $# > 2 )) || [[ ${1-qwen36} == -* || -z ${1-qwen36} ]]; then
+        echo "Usage: bash upgrade [MODEL [OFFLINE_DIRECTORY]]" >&2
+        return 2
+    fi
+    model=${1-qwen36}
+    extra=()
+    agent_options=()
+    if (( $# == 0 )); then
+        # Git also ships assets/ for screenshots. Any payload fragment or the
+        # offline pack's guide keeps an incomplete USB in local-only mode.
+        local marker
+        for marker in START.txt assets/*.gguf* assets/*-bin-ubuntu-cuda* assets/omp-linux-x64*; do
+            if [[ -e $marker || -L $marker ]]; then
+                set -- "$model" assets
+                break
+            fi
+        done
+    fi
+    if (( $# == 2 )); then
+        if [[ ! -d $2 ]]; then
+            echo "Missing offline directory '$2'. No downloads started." >&2
+            return 2
+        fi
+        local directory
+        directory=$(realpath -e -- "$2") || return 2
+        extra=(--from-dir "$directory")
+        agent_options=(--file "$directory/omp-linux-x64")
+    fi
+}
+
+# Permit isolated option tests without starting the privileged installer.
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
 set -euo pipefail
-cd "$(dirname "$0")"
+cd -- "$(dirname -- "$0")"
+upgrade_options "$@"
 if [[ $EUID == 0 || ! -f /opt/llm-asm/engine/launch.py || ! -d /run/systemd/system ]]; then
     echo "Run this from your regular login on the installed llm.asm Ubuntu SSD." >&2
     exit 1
 fi
-model=${1:-qwen36}
 controller=linux-ssd/roadwarrior/roadwarrior.py
 python3 -IB "$controller" advisor
 python3 -IB "$controller" plan "$model"
-extra=()
-agent_options=()
-if [[ $# -eq 0 && -d assets ]]; then
-    set -- qwen36 assets
-fi
-if [[ $# -gt 1 ]]; then
-    extra=(--from-dir "$(realpath -e "$2")")
-    agent_options=(--file "$2/omp-linux-x64")
-fi
 sudo /usr/bin/python3 -IB "$controller" install "$model" "${extra[@]}"
 if [[ "$model" != qwen35 ]]; then
     /usr/local/bin/roadwarrior install-agent "${agent_options[@]}" ||
