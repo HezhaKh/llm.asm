@@ -161,6 +161,19 @@ class LinuxActions(unittest.TestCase):
             with self.assertRaises(qwen.Problem):
                 qwen.perform("read_file", {"path": "~/outside/os-release"})
 
+    def test_roadwarrior_modes(self):
+        self.assertNotIn("chat_template_kwargs", qwen.generation("qwen35", "high"))
+        for model in ("qwen36", "qwen36-q8", "qwen4"):
+            off = qwen.generation(model, "off")
+            self.assertFalse(off["chat_template_kwargs"]["enable_thinking"])
+            high = qwen.generation(model, "high")
+            self.assertEqual(high["reasoning_budget_tokens"], 4096)
+            self.assertTrue(high["chat_template_kwargs"]["enable_thinking"])
+            self.assertGreater(high["max_tokens"], high["reasoning_budget_tokens"])
+        self.assertEqual(qwen.generation("qwen4", "xhigh")["chat_template_kwargs"]["reasoning_effort"], "xhigh")
+        with self.assertRaises(qwen.Problem):
+            qwen.request_body("qwen4", True, [], [qwen.user_message("x" * 60000)], "xhigh")
+
     def test_command(self):
         marker = "literal $HOME; echo other"
         self.assertEqual(qwen.perform("run", {"argv": ["printf", "%s", marker]}), marker)

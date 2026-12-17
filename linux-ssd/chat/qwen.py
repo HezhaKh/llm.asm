@@ -31,6 +31,8 @@ SERVER = ("127.0.0.1", 8080)
 BODY_LIMIT = 1024 * 1024
 CONTEXT = 262144
 TOKEN_LIMIT = 8192
+CUDA_CONTEXT = {"qwen36": 262144, "qwen36-q8": 131072, "qwen4": 65536}
+EFFORT = {"off": (0, 8192), "low": (1024, 8192), "high": (4096, 16384), "xhigh": (16384, 32768)}
 TOOL_LIMIT = 6
 PREVIEW = 6144
 PATH = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -64,6 +66,8 @@ HELP = """Type a request to chat. For example, try
   /status       Check the local Qwen endpoint and GPU activity
   /devices      Inspect hardware and storage locally
   /net          Show addresses and routes locally
+  /think high   Set CUDA thinking to off, low, high or xhigh
+  /rw           Open RoadWarrior if installed, then return here
   /tools on     Enable requests for individually approved Linux actions
   /tools off    Disable model tools and start a fresh conversation
   /clear        Forget the current conversation
@@ -323,13 +327,27 @@ def result_message(name, result):
     return user_message("<tool_response>" + data + "</tool_response>")
 
 
-def request_body(model, tools, history, turn):
+def generation(model, effort):
+    if model not in CUDA_CONTEXT:
+        return {"max_tokens": TOKEN_LIMIT, "temperature": 0.3}
+    budget, maximum = EFFORT[effort]
+    template = {"enable_thinking": bool(budget)}
+    if model == "qwen4":
+        template["reasoning_effort"] = effort
+    return {"max_tokens": maximum, "temperature": 0.6 if budget else 0.7,
+            "top_p": 0.95 if budget else 0.8, "top_k": 20, "min_p": 0,
+            "repeat_penalty": 1, "reasoning_budget_tokens": budget,
+            "chat_template_kwargs": template}
+
+
+def request_body(model, tools, history, turn, effort="high"):
     system = {"role": "system", "content": BASE + (TOOLS if tools else
               "\nTools are disabled. Do not emit tool calls.")}
     # Reserve one token per UTF-8 byte, plus ChatML markers and the next
     # response. Cap the message count to fit the server's 8192 JSON nodes.
     # Drop whole completed turns, keeping the current request and approvals.
-    remaining, slots = CONTEXT - TOKEN_LIMIT - 128, 1024
+    settings = generation(model, effort)
+    remaining, slots = CUDA_CONTEXT.get(model, CONTEXT) - settings["max_tokens"] - 128, 1024
     index = len(history) + 1
     for group in [[system] + turn, *reversed(history)]:
         remaining -= sum(len(m["content"].encode()) + 64 for m in group)
@@ -339,8 +357,7 @@ def request_body(model, tools, history, turn):
         index -= 1
     while index <= len(history):
         messages = [system] + [item for group in history[index:] for item in group] + turn
-        payload = compact({"model": model, "messages": messages, "stream": True,
-                           "max_tokens": TOKEN_LIMIT, "temperature": 0.3}).encode()
+        payload = compact({"model": model, "messages": messages, "stream": True, **settings}).encode()
         if len(payload) <= BODY_LIMIT:
             return payload, index
         index += 1
@@ -572,7 +589,7 @@ def action(name, args):
         return {"ok": False, "error": clipped(exc)}
 
 
-def ask(prompt, tools, history):
+def ask(prompt, tools, history, effort="high"):
     try:
         model = endpoint()
     except (OSError, http.HTTPException) as exc:
@@ -580,7 +597,7 @@ def ask(prompt, tools, history):
     turn = [user_message(prompt)]
     seen = set()
     for step in range(TOOL_LIMIT + 1):
-        body, trim = request_body(model, tools and step < TOOL_LIMIT, history, turn)
+        body, trim = request_body(model, tools and step < TOOL_LIMIT, history, turn, effort)
         if trim:
             del history[:trim]
             note("Earlier turns have left the model's context window.")
@@ -638,8 +655,11 @@ def main():
             note("\nStatus check cancelled.")
         print(rule)
         print(style("  /status   /devices   /net   /shell   /clear   /help   /quit", "1"))
+        if shutil.which("roadwarrior"):
+            print("  /rw   RoadWarrior     /think off | low | high | xhigh   (CUDA)")
         print("  Type a request or use /shell for direct Linux access.")
     history = []
+    effort = "high"
     while True:
         try:
             line = input("\nyou > " if tty else "").strip()
@@ -658,6 +678,19 @@ def main():
                 status()
             elif line in ("/devices", "/net"):
                 print(inspect(HARDWARE if line == "/devices" else NETWORK))
+            elif line == "/think" or line.startswith("/think "):
+                requested = line.partition(" ")[2].strip()
+                if requested and requested not in EFFORT:
+                    raise Problem("Choose off, low, high or xhigh.")
+                effort = requested or effort
+                print(f"CUDA thinking {effort}. The native Qwen3.5 profile always answers directly.")
+            elif line == "/rw":
+                if not tty or not os.path.isfile("/usr/local/bin/roadwarrior"):
+                    raise Problem("RoadWarrior requires the Ubuntu console update.")
+                subprocess.run(["/usr/local/bin/roadwarrior"])
+                history.clear()
+                print("Back in Qwen. Started a fresh conversation.")
+                status()
             elif line == "/shell":
                 if not tty:
                     raise Problem("/shell requires a terminal.")
@@ -675,7 +708,7 @@ def main():
             else:
                 if tty and readline:
                     readline.add_history(line)
-                ask(line, tools, history)
+                ask(line, tools, history, effort)
         except EOFError:
             return
         except KeyboardInterrupt:

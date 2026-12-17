@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# In-place update for the Ubuntu llm.asm SSD. No partition or boot changes.
+set -euo pipefail
+cd "$(dirname "$0")"
+if [[ $EUID == 0 || ! -f /opt/llm-asm/engine/launch.py || ! -d /run/systemd/system ]]; then
+    echo "Run this from your regular login on the installed llm.asm Ubuntu SSD." >&2
+    exit 1
+fi
+model=${1:-qwen36}
+controller=linux-ssd/roadwarrior/roadwarrior.py
+python3 -IB "$controller" advisor
+python3 -IB "$controller" plan "$model"
+extra=()
+agent_options=()
+if [[ $# -eq 0 && -d assets ]]; then
+    set -- qwen36 assets
+fi
+if [[ $# -gt 1 ]]; then
+    extra=(--from-dir "$(realpath -e "$2")")
+    agent_options=(--file "$2/omp-linux-x64")
+fi
+sudo /usr/bin/python3 -IB "$controller" install "$model" "${extra[@]}"
+if [[ "$model" != qwen35 ]]; then
+    /usr/local/bin/roadwarrior install-agent "${agent_options[@]}" ||
+        echo "To retry the optional coding agent, run roadwarrior install-agent."
+fi
+/usr/local/bin/roadwarrior bench || echo "To retry the benchmark, run roadwarrior bench."
+echo "Installed. Use qwen-rw for chat, roadwarrior for the menu, or roadwarrior watch."

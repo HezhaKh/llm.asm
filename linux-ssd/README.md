@@ -1,5 +1,9 @@
 # Ubuntu SSD installer for the X570-E
 
+Already running Ubuntu on your SSD? [Add the RoadWarrior model manager,
+CUDA Qwen3.6, thinking controls and coding agent](roadwarrior/README.md).
+The update keeps your installed Qwen3.5 model and partitions.
+
 Boot the prepared LLMASM stick once to install a local Linux console on a
 dedicated SSD. It uses [Ubuntu Base 24.04 LTS](https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/)
 and Ubuntu's kernel, precompiled NVIDIA 580 open modules, firmware and
