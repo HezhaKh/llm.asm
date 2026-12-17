@@ -84,6 +84,15 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(len(m.history()), 2)
         self.assertNotIn("HIDDEN", m.HISTORY.read_text())
 
+    def test_idle_rates(self):
+        raw = (b"llamacpp:prompt_tokens_total 15\nllamacpp:prompt_seconds_total 0.522766\n"
+               b"llamacpp:tokens_predicted_total 10\nllamacpp:tokens_predicted_seconds_total 0.063615\n"
+               b"llamacpp:prompt_tokens_seconds 0\nllamacpp:predicted_tokens_seconds 0\n")
+        with patch.object(m, "get", return_value=raw):
+            self.assertEqual(m.metrics()["prefill"], round(15 / 0.522766, 2))
+            self.assertEqual(m.metrics()["decode"], round(10 / 0.063615, 2))
+        self.assertEqual(m.metrics()["decode"], 102.5)
+
     def test_incomplete_or_busy(self):
         with patch.object(m, "metrics", return_value={"active": 1}), self.assertRaises(RuntimeError):
             m.benchmark()

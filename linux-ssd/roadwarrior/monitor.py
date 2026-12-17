@@ -40,10 +40,10 @@ def benchmark_prompt(workload):
     raise ValueError("Unknown workload")
 
 
-def number(value):
+def number(value, digits=2):
     try:
         n = float(value)
-        return round(n, 2) if math.isfinite(n) and 0 <= n < 1e16 else None
+        return round(n, digits) if math.isfinite(n) and 0 <= n < 1e16 else None
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -78,12 +78,23 @@ def metrics():
     for line in get("/metrics").decode(errors="replace").splitlines():
         pair = line.removeprefix("llamacpp:").split()
         if len(pair) == 2:
-            fields[pair[0]] = number(pair[1])
+            fields[pair[0]] = number(pair[1], 9)
+
+    def average(tokens, duration, fallback):
+        # The rates since the last /metrics scrape reset to zero on idle polls.
+        # Use the process totals so two open monitors see the same averages.
+        count, seconds = fields.get(tokens), fields.get(duration)
+        if count is not None and seconds:
+            return number(count / seconds)
+        return fields.get(fallback)
+
     drafted = fields.get("spec_decode_num_draft_tokens_total")
     accepted = fields.get("spec_decode_num_accepted_tokens_total")
     return dict(active=fields.get("requests_processing"), queued=fields.get("requests_deferred"),
                 generated=fields.get("tokens_predicted_total", fields.get("completion_tokens_total")),
-                prefill=fields.get("prompt_tokens_seconds"), decode=fields.get("predicted_tokens_seconds"),
+                prefill=average("prompt_tokens_total", "prompt_seconds_total", "prompt_tokens_seconds"),
+                decode=average("tokens_predicted_total", "tokens_predicted_seconds_total",
+                               "predicted_tokens_seconds"),
                 mtp_pct=pct(accepted, drafted))
 
 

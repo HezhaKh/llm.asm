@@ -174,6 +174,15 @@ class LinuxActions(unittest.TestCase):
         with self.assertRaises(qwen.Problem):
             qwen.request_body("qwen4", True, [], [qwen.user_message("x" * 60000)], "xhigh")
 
+    def test_foreground_menu_survives_interrupt(self):
+        with patch.object(qwen.subprocess, "Popen") as launch:
+            child = launch.return_value.__enter__.return_value
+            child.wait.side_effect = [KeyboardInterrupt, 0]
+            self.assertEqual(qwen.foreground([qwen.MANAGER]), 0)
+            launch.assert_called_once_with([qwen.MANAGER])
+            self.assertEqual(child.wait.call_count, 2)
+            child.kill.assert_not_called()
+
     def test_coding_agent(self):
         with (tempfile.TemporaryDirectory() as folder,
               patch("sys.stdin.isatty", return_value=True) as tty,
@@ -181,7 +190,7 @@ class LinuxActions(unittest.TestCase):
               patch.object(os, "geteuid", return_value=1000),
               patch("os.path.isfile", return_value=True),
               patch.object(qwen, "note"),
-              patch.object(qwen.subprocess, "run") as run):
+              patch.object(qwen, "foreground") as run):
             with self.assertRaises(qwen.Problem):
                 qwen.start_agent("")
             project = Path(folder).resolve() / "Project with spaces"

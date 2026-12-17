@@ -563,6 +563,17 @@ def status(effort="high"):
     print(gpu_rows())
 
 
+def foreground(argv, **options):
+    # Ctrl+C is delivered to both chat and the foreground program. Leave it to
+    # the child to decide whether to exit or return to its own menu.
+    with subprocess.Popen(argv, **options) as child:
+        while True:
+            try:
+                return child.wait()
+            except KeyboardInterrupt:
+                continue
+
+
 def start_agent(path):
     if not sys.stdin.isatty() or not sys.stdout.isatty() or os.geteuid() == 0:
         raise Problem("Use /agent from an interactive user session.")
@@ -574,7 +585,7 @@ def start_agent(path):
     if not folder.is_dir():
         raise Problem("Expected a project directory.")
     note(f"Opening OMP in {folder}. OMP has its own permission controls and runs as your user.")
-    subprocess.run([MANAGER, "agent"], cwd=folder)
+    foreground([MANAGER, "agent"], cwd=folder)
 
 
 def approve(name, args):
@@ -713,7 +724,7 @@ def main():
             elif line == "/rw":
                 if not tty or not os.path.isfile(MANAGER):
                     raise Problem("RoadWarrior requires the Ubuntu console update.")
-                subprocess.run([MANAGER])
+                foreground([MANAGER])
                 history.clear()
                 print("Back in Qwen. Started a fresh conversation.")
                 status(effort)
@@ -721,7 +732,7 @@ def main():
                 if not tty:
                     raise Problem("/shell requires a terminal.")
                 print("Bash   |   Type exit to return to Qwen.")
-                subprocess.call(["/bin/bash", "-i"])
+                foreground(["/bin/bash", "-i"])
             elif line in ("/tools on", "/tools off", "/tools"):
                 if line == "/tools on" and (not tty or os.geteuid() == 0):
                     raise Problem("Tools require a non-root terminal session.")
