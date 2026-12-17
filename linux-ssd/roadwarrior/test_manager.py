@@ -147,6 +147,15 @@ class Management(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 rw.health("qwen36", UUID)
 
+    def test_wait_for_agent(self):
+        with (patch.object(rw, "online", side_effect=[ConnectionRefusedError(), "qwen4", "qwen36", "qwen36"]),
+              patch.object(rw, "api", side_effect=[{"status": "loading"}, {"status": "ok"}]),
+              patch.object(rw.time, "sleep") as sleep):
+            rw.await_agent_server("qwen36")
+            self.assertEqual(sleep.call_count, 3)
+            with self.assertRaisesRegex(RuntimeError, "Timed out"):
+                rw.await_agent_server("qwen36", timeout=0)
+
 
 if __name__ == "__main__":
     unittest.main()

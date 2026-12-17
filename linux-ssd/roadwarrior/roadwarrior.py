@@ -44,7 +44,7 @@ Description=RoadWarrior local inference on RTX PRO 5000
 ExecStart=
 ExecStart=/usr/bin/python3 -I -B {ROOT}/roadwarrior.py serve
 """
-MODULES = ("profiles.py", "artifacts.py", "roadwarrior.py", "monitor.py", "agents.py")
+MODULES = ("profiles.py", "artifacts.py", "roadwarrior.py", "monitor.py", "agents.py", "agent_bench.py")
 
 
 def selected():
@@ -77,6 +77,22 @@ def api(path, body=None, timeout=4):
 
 def online():
     return api("/v1/models")["data"][0]["id"]
+
+
+def await_agent_server(key, timeout=420):
+    deadline = time.monotonic() + timeout
+    announced = False
+    while time.monotonic() < deadline:
+        try:
+            if online() == key and api("/health").get("status") == "ok":
+                return
+        except (OSError, http.client.HTTPException, ValueError, RuntimeError, KeyError, IndexError):
+            pass
+        if not announced:
+            print(f"Loading {key} on the RTX PRO 5000. Ctrl+C opens Bash.", flush=True)
+            announced = True
+        time.sleep(2)
+    raise RuntimeError(f"Timed out loading {key}. Check roadwarrior logs and retry.")
 
 
 def status():
@@ -349,8 +365,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action")
     for name in ("advisor", "models", "current", "watch", "logs", "start", "stop",
-                 "restart", "serve", "chat", "wire", "agent"):
+                 "restart", "serve", "chat", "wire"):
         sub.add_parser(name)
+    for name in ("agent", "agent-bench"):
+        p = sub.add_parser(name)
+        p.add_argument("--auto-approve", action="store_true", help="Approve ordinary OMP tool calls automatically")
+        if name == "agent":
+            p.add_argument("--wait-ready", action="store_true", help="Wait for the inference service at login")
     sub.add_parser("install-agent").add_argument("--file", type=Path)
     for name in ("install", "switch", "plan"):
         p = sub.add_parser(name)
@@ -395,11 +416,21 @@ def main(argv=None):
         if action == "install-agent":
             print(agents.install(source=args.file))
         key = selected()
-        print(agents.wire(key, PROFILES[key].context))
-        if action == "agent":
-            executable = agents.home() / agents.BINARY
-            os.execv(executable, [str(executable), "--profile", "roadwarrior",
-                                  "--offline", "--model", f"roadwarrior/{key}"])
+        wired = agents.wire(key, PROFILES[key].context)
+        if action in ("agent", "agent-bench"):
+            bench = action == "agent-bench"
+            cmd = agents.launch_args(key, automatic=args.auto_approve, benchmark=bench)
+            if bench or args.wait_ready:
+                await_agent_server(key)
+            if bench:
+                import agent_bench
+                summary = agent_bench.benchmark(cmd)
+                if summary["passed"] != summary["total"]:
+                    raise SystemExit(1)
+            else:
+                os.execv(cmd[0], cmd)
+        else:
+            print(wired)
 
 
 if __name__ == "__main__":

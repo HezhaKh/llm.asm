@@ -53,6 +53,19 @@ class Wiring(unittest.TestCase):
             agents.wire("qwen36", 131072)
         self.assertEqual(self.profile.read_text(), "providers: {}")
 
+    def test_console_and_bench(self):
+        base = agents.launch_args("qwen36")
+        self.assertNotIn("--auto-approve", base)
+        live = agents.launch_args("qwen36", automatic=True)
+        bench = agents.launch_args("qwen36", automatic=True, benchmark=True)
+        self.assertEqual(live[:-2], bench[:-2])
+        self.assertEqual(live[-2:], ["--cwd", str(Path.cwd())])
+        self.assertEqual(bench[-2:], ["--no-session", "-p"])
+        self.assertIn("--auto-approve", live)
+        self.assertIn("--offline", live)
+        self.assertEqual(live[live.index("--model") + 1], "roadwarrior/qwen36")
+        self.assertEqual(live[live.index("--thinking") + 1], "high")
+
     @unittest.skipUnless(sys.platform == "linux", "Linux x86-64 client")
     @patch.object(agents.urllib.request, "urlopen")
     def test_pin_and_no_overwrite(self, fetch):

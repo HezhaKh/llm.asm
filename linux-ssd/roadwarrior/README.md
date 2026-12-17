@@ -92,6 +92,8 @@ and [stock Qwen4](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/3491e7
 | `roadwarrior bench --workload prose --tokens 256` | Measure ordinary writing with a short prompt |
 | `roadwarrior bench --workload long --tokens 256` | Measure a longer synthetic weather report prompt |
 | `roadwarrior agent` | Wire and launch the dedicated OMP coding profile |
+| `roadwarrior agent --wait-ready --auto-approve` | Wait for the local model and start OMP with ordinary tool calls approved |
+| `roadwarrior agent-bench --auto-approve` | Check real agent reads, file edits and a shell command in fresh temporary directories |
 
 Inside chat, use `/rw` for the menu. `/think off`, `/think low`,
 `/think high` (default) and `/think xhigh` set CUDA reasoning budgets of
@@ -109,6 +111,29 @@ and its provider profile are installed under your login account.
 `roadwarrior install-agent` retries a failed optional download.
 `roadwarrior wire` refreshes that profile after a switch. The existing native
 Qwen3.5 profile uses the chat client's own tools and doesn't support OMP.
+
+### Starting the agent on a dedicated console
+
+The agent uses your Ubuntu account. The `--auto-approve` option applies
+[OMP's automatic approval mode](https://github.com/can1357/oh-my-pi/blob/v19.7.1/docs/approval-mode.md)
+for that session. Explicit tool policies can still block actions. An account with
+passwordless sudo gives the agent administrative control. Automatic console login
+would also give that control to anyone at the keyboard. Keep such a workstation
+physically secure and treat external files and web pages as untrusted input.
+The installer leaves authentication settings unchanged.
+
+For a dedicated console, the launch command is
+`roadwarrior agent --wait-ready --auto-approve`. Start it from a trusted working
+directory. It waits up to seven minutes for the selected local CUDA model, then
+starts the interactive client with high thinking. Use `/exit` for Bash.
+
+The agent benchmark uses that same runtime, model and reasoning level. Each
+task starts a fresh process with no session saved and no input from the terminal.
+It checks a random file value, a two-file change and the receipt and total
+from a generated Python program. Timings include process startup, tool calls
+and the final reply. The benchmark creates scratch files and checks results.
+Those directories are working locations, not a sandbox. The agent retains
+the permissions of the account running it.
 
 ## Measure and troubleshoot
 
