@@ -174,6 +174,31 @@ class LinuxActions(unittest.TestCase):
         with self.assertRaises(qwen.Problem):
             qwen.request_body("qwen4", True, [], [qwen.user_message("x" * 60000)], "xhigh")
 
+    def test_coding_agent(self):
+        with (tempfile.TemporaryDirectory() as folder,
+              patch("sys.stdin.isatty", return_value=True) as tty,
+              patch("sys.stdout.isatty", return_value=True),
+              patch.object(os, "geteuid", return_value=1000),
+              patch("os.path.isfile", return_value=True),
+              patch.object(qwen, "note"),
+              patch.object(qwen.subprocess, "run") as run):
+            with self.assertRaises(qwen.Problem):
+                qwen.start_agent("")
+            project = Path(folder).resolve() / "Project with spaces"
+            project.mkdir()
+            qwen.start_agent(str(project))
+            tty.return_value = False
+            with self.assertRaises(qwen.Problem):
+                qwen.start_agent(str(project))
+            run.assert_called_once_with([qwen.MANAGER, "agent"], cwd=project)
+
+    def test_status_effort(self):
+        with (patch.object(qwen, "endpoint", return_value="qwen36"),
+              patch.object(qwen, "gpu_rows", return_value=""), redirect_stdout(io.StringIO()) as out):
+            qwen.status("xhigh")
+        for detail in ("Qwen3.6 35B Q4_K_M", "262,144 context", "xhigh (16,384)", "32,768 output limit"):
+            self.assertIn(detail, out.getvalue())
+
     def test_command(self):
         marker = "literal $HOME; echo other"
         self.assertEqual(qwen.perform("run", {"argv": ["printf", "%s", marker]}), marker)

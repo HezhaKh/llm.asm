@@ -101,6 +101,9 @@ Use the API or OMP for image input on Qwen3.6. The terminal chat is text only.
 
 OMP is an independent coding client with its own permission controls.
 It can run commands as your user. Start it in a project you trust.
+In chat, type `/agent ~/my-project` with an existing project directory.
+You can use a path with spaces directly after `/agent`. The agent opens a
+separate session. Exiting it returns you to chat.
 The pinned [OMP binary](https://github.com/can1357/oh-my-pi/releases/tag/v19.7.1)
 and its provider profile are installed under your login account.
 `roadwarrior install-agent` retries a failed optional download.

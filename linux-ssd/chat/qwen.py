@@ -32,6 +32,9 @@ BODY_LIMIT = 1024 * 1024
 CONTEXT = 262144
 TOKEN_LIMIT = 8192
 CUDA_CONTEXT = {"qwen36": 262144, "qwen36-q8": 131072, "qwen4": 65536}
+MODEL_NAMES = {"qwen35": "Qwen3.5 35B Q8_0", "qwen36": "Qwen3.6 35B Q4_K_M",
+               "qwen36-q8": "Qwen3.6 35B Q8_0", "qwen4": "Qwen4 35B Q4_K_M"}
+MANAGER = "/usr/local/bin/roadwarrior"
 EFFORT = {"off": (0, 8192), "low": (1024, 8192), "high": (4096, 16384), "xhigh": (16384, 32768)}
 TOOL_LIMIT = 6
 PREVIEW = 6144
@@ -68,6 +71,7 @@ HELP = """Type a request to chat. For example, try
   /net          Show addresses and routes locally
   /think high   Set CUDA thinking to off, low, high or xhigh
   /rw           Open RoadWarrior if installed, then return here
+  /agent PATH   Open the local OMP coding agent in a trusted project
   /tools on     Enable requests for individually approved Linux actions
   /tools off    Disable model tools and start a fresh conversation
   /clear        Forget the current conversation
@@ -542,16 +546,35 @@ def gpu_rows():
     return "\n".join(rows)
 
 
-def status():
+def status(effort="high"):
     try:
         model = endpoint()
-        print(style("LOCAL  ", "1;32") + model + "   |   127.0.0.1:8080")
-        print("The first request can take a minute while the weights load.")
+        print(style("LOCAL  ", "1;32") + MODEL_NAMES.get(model, model) + "   |   127.0.0.1:8080")
+        if model in CUDA_CONTEXT:
+            budget, limit = EFFORT[effort]
+            print(f"CUDA   {CUDA_CONTEXT[model]:,} context   |   thinking {effort} ({budget:,})"
+                  f"   |   {limit:,} output limit")
+        elif model == "qwen35":
+            print("Native assembly   |   Direct answers   |   262,144 context")
     except (OSError, http.HTTPException, Problem, ValueError, TypeError, KeyError, IndexError) as exc:
         note(f"Waiting for local inference ({exc}). Use /status to check again.")
         print("For diagnostics use /shell then llm-status or journalctl -u llm-asm -b -n 50.")
     print(clean(f"HOST   Linux {platform.release()}   |   {Path.home()}"))
     print(gpu_rows())
+
+
+def start_agent(path):
+    if not sys.stdin.isatty() or not sys.stdout.isatty() or os.geteuid() == 0:
+        raise Problem("Use /agent from an interactive user session.")
+    if not os.path.isfile(MANAGER):
+        raise Problem("The coding agent requires the RoadWarrior update.")
+    if not path:
+        raise Problem("Choose a trusted project, for example /agent ~/my-project")
+    folder = Path(path).expanduser().resolve(strict=True)
+    if not folder.is_dir():
+        raise Problem("Expected a project directory.")
+    note(f"Opening OMP in {folder}. OMP has its own permission controls and runs as your user.")
+    subprocess.run([MANAGER, "agent"], cwd=folder)
 
 
 def approve(name, args):
@@ -657,6 +680,7 @@ def main():
         print(style("  /status   /devices   /net   /shell   /clear   /help   /quit", "1"))
         if shutil.which("roadwarrior"):
             print("  /rw   RoadWarrior     /think off | low | high | xhigh   (CUDA)")
+            print("  /agent PATH   Open the local coding agent in a trusted project")
         print("  Type a request or use /shell for direct Linux access.")
     history = []
     effort = "high"
@@ -675,7 +699,7 @@ def main():
                     readline.clear_history()
                 print("Conversation cleared.")
             elif line == "/status":
-                status()
+                status(effort)
             elif line in ("/devices", "/net"):
                 print(inspect(HARDWARE if line == "/devices" else NETWORK))
             elif line == "/think" or line.startswith("/think "):
@@ -684,13 +708,15 @@ def main():
                     raise Problem("Choose off, low, high or xhigh.")
                 effort = requested or effort
                 print(f"CUDA thinking {effort}. The native Qwen3.5 profile always answers directly.")
+            elif line == "/agent" or line.startswith("/agent "):
+                start_agent(line.partition(" ")[2].strip())
             elif line == "/rw":
-                if not tty or not os.path.isfile("/usr/local/bin/roadwarrior"):
+                if not tty or not os.path.isfile(MANAGER):
                     raise Problem("RoadWarrior requires the Ubuntu console update.")
-                subprocess.run(["/usr/local/bin/roadwarrior"])
+                subprocess.run([MANAGER])
                 history.clear()
                 print("Back in Qwen. Started a fresh conversation.")
-                status()
+                status(effort)
             elif line == "/shell":
                 if not tty:
                     raise Problem("/shell requires a terminal.")
